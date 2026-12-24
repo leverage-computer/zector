@@ -7,6 +7,7 @@ const builtin = @import("builtin");
 const config = @import("config");
 const fastscan = @import("fastscan.zig");
 const FastScanIndex = fastscan.FastScanIndex;
+const persistence = @import("persistence.zig");
 
 const STORAGE_MODE: []const u8 = config.storage_mode;
 comptime {
@@ -23,6 +24,12 @@ else if (std.mem.eql(u8, STORAGE_MODE, "sq8"))
     i8
 else
     f32;
+
+fn currentStorageScalarKind() persistence.StorageScalarKind {
+    if (comptime StorageScalar == f16) return .f16;
+    if (comptime StorageScalar == i8) return .sq8;
+    return .f32;
+}
 
 // Configuration constants
 const VECTOR_ALIGNMENT = 64; // For AVX-512 and cache line alignment
@@ -901,6 +908,8 @@ const VectorStorage = struct {
     slab_capacity_vectors: usize,
     use_slabs: bool,
     use_mmap: bool,
+    /// When true, `data` points into an external read-only mmap region owned by VectorDB.
+    borrowed: bool = false,
     // Quantization support for memory efficiency
     quantized_data: ?[]align(CACHE_LINE_SIZE) u8,
     use_quantization: bool,
@@ -919,6 +928,7 @@ const VectorStorage = struct {
             .slab_capacity_vectors = @max(STORAGE_SLAB_VECTORS, initial_capacity),
             .use_slabs = true,
             .use_mmap = false,
+            .borrowed = false,
             .quantized_data = null,
             .use_quantization = false,
             .quantization_bits = 8,
@@ -957,6 +967,7 @@ const VectorStorage = struct {
             .slab_capacity_vectors = 0,
             .use_slabs = false,
             .use_mmap = initial_size >= MMAP_THRESHOLD,
+            .borrowed = false,
             .quantized_data = null,
             .use_quantization = false,
             .quantization_bits = 8,
@@ -974,7 +985,36 @@ const VectorStorage = struct {
         return storage;
     }
 
+    pub fn initBorrowed(
+        allocator: mem.Allocator,
+        dimension: usize,
+        count: usize,
+        data: []align(VECTOR_ALIGNMENT) u8,
+    ) VectorStorage {
+        return .{
+            .allocator = allocator,
+            .file = null,
+            .data = data,
+            .mmap_data = null,
+            .slabs = std.ArrayList([]align(VECTOR_ALIGNMENT) u8).init(allocator),
+            .dimension = dimension,
+            .count = count,
+            .capacity = count,
+            .slab_capacity_vectors = 0,
+            .use_slabs = false,
+            .use_mmap = false,
+            .borrowed = true,
+            .quantized_data = null,
+            .use_quantization = false,
+            .quantization_bits = 8,
+        };
+    }
+
     pub fn deinit(self: *VectorStorage) void {
+        if (self.borrowed) {
+            self.slabs.deinit();
+            return;
+        }
         if (self.use_slabs) {
             for (self.slabs.items) |slab| {
                 self.allocator.free(slab);
@@ -1051,6 +1091,7 @@ const VectorStorage = struct {
     }
 
     pub fn addVector(self: *VectorStorage, vector: []const f32) !usize {
+        if (self.borrowed) return error.ReadOnlyIndex;
         if (vector.len != self.dimension) return error.InvalidDimension;
 
         if (self.count >= self.capacity) {
@@ -1101,6 +1142,7 @@ const VectorStorage = struct {
 
     /// Pre-allocate storage capacity for batch operations
     pub fn reserveCapacity(self: *VectorStorage, additional_count: usize) !void {
+        if (self.borrowed) return error.ReadOnlyIndex;
         const needed_capacity = self.count + additional_count;
         if (needed_capacity <= self.capacity) return; // Already have enough capacity
 
@@ -1151,6 +1193,7 @@ const VectorStorage = struct {
 
     /// Parallel batch append with in-place normalization into pre-allocated storage.
     pub fn appendBatchNormalized(self: *VectorStorage, vectors: []const []const f32) !usize {
+        if (self.borrowed) return error.ReadOnlyIndex;
         const start_idx = self.count;
         if (vectors.len == 0) return start_idx;
 
@@ -1204,6 +1247,7 @@ const VectorStorage = struct {
     }
 
     fn grow(self: *VectorStorage) !void {
+        if (self.borrowed) return error.ReadOnlyIndex;
         if (self.use_slabs) {
             try self.addSlab(self.slab_capacity_vectors);
             return;
@@ -1448,6 +1492,13 @@ const HNSWIndex = struct {
     flat0_edges: []u32,
     flat0_lens: []u32,
     flat0_stride: usize,
+    /// Read-only zero-copy mmap-backed graph views (owned by VectorDB.mmap_region).
+    is_mmap: bool,
+    mmap_node_count: usize,
+    mmap_node_levels: []const u8,
+    mmap_upper_node_slot: []const u32,
+    mmap_upper_offsets: []const u64,
+    mmap_upper_edges: []const u32,
     /// Optional int8 codes (count*dim) used for construction-time distances.
     /// When set, insert searches and neighbor-selection heuristics run on i8
     /// kernels (4x less memory traffic than f32). Owned by VectorDB.
@@ -1482,6 +1533,12 @@ const HNSWIndex = struct {
             .flat0_edges = &[_]u32{},
             .flat0_lens = &[_]u32{},
             .flat0_stride = 0,
+            .is_mmap = false,
+            .mmap_node_count = 0,
+            .mmap_node_levels = &[_]u8{},
+            .mmap_upper_node_slot = &[_]u32{},
+            .mmap_upper_offsets = &[_]u64{},
+            .mmap_upper_edges = &[_]u32{},
             .build_codes = &[_]i8{},
             .build_scales = &[_]f32{},
             .build_dim = 0,
@@ -1506,8 +1563,10 @@ const HNSWIndex = struct {
         self.edge_pool.deinit();
         self.distance_pool.deinit();
         if (self.level_cursors.len > 0) self.allocator.free(self.level_cursors);
-        if (self.flat0_edges.len > 0) self.allocator.free(self.flat0_edges);
-        if (self.flat0_lens.len > 0) self.allocator.free(self.flat0_lens);
+        if (!self.is_mmap) {
+            if (self.flat0_edges.len > 0) self.allocator.free(self.flat0_edges);
+            if (self.flat0_lens.len > 0) self.allocator.free(self.flat0_lens);
+        }
         if (self.scratch_idx.len > 0) self.allocator.free(self.scratch_idx);
         if (self.scratch_visited.len > 0) self.allocator.free(self.scratch_visited);
         if (self.scratch_candidates.len > 0) self.allocator.free(self.scratch_candidates);
@@ -1692,6 +1751,30 @@ const HNSWIndex = struct {
         return offset;
     }
 
+    pub inline fn nodeCount(self: *const HNSWIndex) usize {
+        return if (self.is_mmap) self.mmap_node_count else self.nodes.items.len;
+    }
+
+    pub inline fn nodeLevel(self: *const HNSWIndex, node_idx: usize) u8 {
+        return if (self.is_mmap) self.mmap_node_levels[node_idx] else self.nodes.items[node_idx].level;
+    }
+
+    pub inline fn getConnectionsMmap(self: *const HNSWIndex, node_idx: usize, level: usize) []const u32 {
+        if (level == 0) {
+            if (self.flat0_edges.len == 0 or self.flat0_lens.len == 0) return &[_]u32{};
+            const len = self.flat0_lens[node_idx];
+            return self.flat0_edges[node_idx * self.flat0_stride ..][0..len];
+        }
+        if (self.mmap_node_levels.len == 0 or level > self.mmap_node_levels[node_idx]) return &[_]u32{};
+        if (self.mmap_upper_node_slot.len == 0) return &[_]u32{};
+        const base_slot = self.mmap_upper_node_slot[node_idx];
+        if (base_slot == persistence.UPPER_SLOT_NONE) return &[_]u32{};
+        const slot = @as(usize, base_slot) + (level - 1);
+        const start: usize = @intCast(self.mmap_upper_offsets[slot]);
+        const end: usize = @intCast(self.mmap_upper_offsets[slot + 1]);
+        return self.mmap_upper_edges[start..end];
+    }
+
     /// Get connections for a node at a specific level
     fn getConnections(self: *HNSWIndex, node_idx: usize, level: usize) []usize {
         const node = &self.nodes.items[node_idx];
@@ -1824,10 +1907,12 @@ const HNSWIndex = struct {
     }
 
     pub fn insert(self: *HNSWIndex, idx: usize, storage: *const VectorStorage) !void {
+        if (self.is_mmap) return error.ReadOnlyIndex;
         try self.insertParallel(idx, storage);
     }
 
     pub fn insertParallel(self: *HNSWIndex, idx: usize, storage: *const VectorStorage) !void {
+        if (self.is_mmap) return error.ReadOnlyIndex;
         {
             self.build_rwlock.lock();
             defer self.build_rwlock.unlock();
@@ -1962,6 +2047,7 @@ const HNSWIndex = struct {
     /// Optimized concurrent insert path used by batch ingestion.
     /// Expects `nodes[idx]` to already exist with a selected level.
     pub fn insertParallelNoAlloc(self: *HNSWIndex, idx: usize, storage: *const VectorStorage) !void {
+        if (self.is_mmap) return error.ReadOnlyIndex;
         const level = self.nodes.items[idx].level;
         var old_entry: usize = 0;
         var entry_level: u8 = 0;
@@ -2217,7 +2303,7 @@ const HNSWIndex = struct {
         storage: *const VectorStorage,
     ) ![]SearchItem {
         const ef = @max(num_closest, 1);
-        const ctx = try self.acquireSearchContext(ef, self.nodes.items.len);
+        const ctx = try self.acquireSearchContext(ef, self.nodeCount());
         const visited = ctx.visited;
         const mark = ctx.mark;
         const c_items = ctx.candidates; // sorted descending (closest at end)
@@ -2238,25 +2324,46 @@ const HNSWIndex = struct {
 
             if (w_len >= ef and current.distance > sortedWorstDist(w_items, w_len)) break;
 
-            if (layer > self.nodes.items[current.idx].level) continue;
-            const connections = self.getConnections(current.idx, layer);
+            if (layer > self.nodeLevel(current.idx)) continue;
+            if (self.is_mmap) {
+                const connections = self.getConnectionsMmap(current.idx, layer);
+                const prefetch_count = @min(connections.len, 8);
+                for (connections[0..prefetch_count]) |nb32| {
+                    const vec = storage.getVector(nb32);
+                    @prefetch(vec.ptr, .{ .rw = .read, .locality = 0, .cache = .data });
+                }
+                for (connections) |nb32| {
+                    const neighbor: usize = nb32;
+                    if (isVisited(&bloom, visited, neighbor, mark)) continue;
+                    markVisited(&bloom, visited, neighbor, mark);
 
-            const prefetch_count = @min(connections.len, 8);
-            for (connections[0..prefetch_count]) |neighbor| {
-                const vec = storage.getVector(neighbor);
-                @prefetch(vec.ptr, .{ .rw = .read, .locality = 0, .cache = .data });
-                @prefetch(@as([*]const u8, @ptrCast(&self.nodes.items[neighbor])), .{ .rw = .read, .locality = 1, .cache = .data });
-            }
+                    const dist = VectorOps.cosineDistanceQueryStorage(query, storage.getVector(neighbor));
 
-            for (connections) |neighbor| {
-                if (isVisited(&bloom, visited, neighbor, mark)) continue;
-                markVisited(&bloom, visited, neighbor, mark);
+                    if (w_len < ef or dist < sortedWorstDist(w_items, w_len)) {
+                        sortedInsertDesc(c_items, &c_len, .{ .idx = neighbor, .distance = dist });
+                        sortedInsertAsc(w_items, &w_len, ef, .{ .idx = neighbor, .distance = dist });
+                    }
+                }
+            } else {
+                const connections = self.getConnections(current.idx, layer);
 
-                const dist = VectorOps.cosineDistanceQueryStorage(query, storage.getVector(neighbor));
+                const prefetch_count = @min(connections.len, 8);
+                for (connections[0..prefetch_count]) |neighbor| {
+                    const vec = storage.getVector(neighbor);
+                    @prefetch(vec.ptr, .{ .rw = .read, .locality = 0, .cache = .data });
+                    @prefetch(@as([*]const u8, @ptrCast(&self.nodes.items[neighbor])), .{ .rw = .read, .locality = 1, .cache = .data });
+                }
 
-                if (w_len < ef or dist < sortedWorstDist(w_items, w_len)) {
-                    sortedInsertDesc(c_items, &c_len, .{ .idx = neighbor, .distance = dist });
-                    sortedInsertAsc(w_items, &w_len, ef, .{ .idx = neighbor, .distance = dist });
+                for (connections) |neighbor| {
+                    if (isVisited(&bloom, visited, neighbor, mark)) continue;
+                    markVisited(&bloom, visited, neighbor, mark);
+
+                    const dist = VectorOps.cosineDistanceQueryStorage(query, storage.getVector(neighbor));
+
+                    if (w_len < ef or dist < sortedWorstDist(w_items, w_len)) {
+                        sortedInsertDesc(c_items, &c_len, .{ .idx = neighbor, .distance = dist });
+                        sortedInsertAsc(w_items, &w_len, ef, .{ .idx = neighbor, .distance = dist });
+                    }
                 }
             }
         }
@@ -2268,6 +2375,7 @@ const HNSWIndex = struct {
     /// Snapshot layer-0 adjacency into a flat fixed-stride u32 array.
     /// Must be rebuilt after any inserts (callers go through rebuildTurboIndex).
     fn buildFlatLayer0(self: *HNSWIndex) !void {
+        if (self.is_mmap) return error.ReadOnlyIndex;
         const n = self.nodes.items.len;
         const stride = self.m * 2;
         if (n == 0 or n > std.math.maxInt(u32)) return;
@@ -2305,7 +2413,7 @@ const HNSWIndex = struct {
         num_closest: usize,
     ) ![]SearchItem {
         const ef = @max(num_closest, 1);
-        const ctx = try self.acquireSearchContext(ef, self.nodes.items.len);
+        const ctx = try self.acquireSearchContext(ef, self.nodeCount());
         const bits = ctx.visited_bits;
         const dirty = ctx.dirty_words;
         var dirty_len: usize = 0;
@@ -2394,7 +2502,7 @@ const HNSWIndex = struct {
         // Allow harder queries to explore up to 3x ef while adaptive epsilon stops
         // easy queries early — reallocating compute from easy queries to hard ones.
         const ef = if (ef_req >= 32) @min(ef_req * 3, 1536) else ef_req;
-        const ctx = try self.acquireSearchContext(ef, self.nodes.items.len);
+        const ctx = try self.acquireSearchContext(ef, self.nodeCount());
         const bits = ctx.visited_bits;
         const dirty = ctx.dirty_words;
         var dirty_len: usize = 0;
@@ -2535,7 +2643,7 @@ const HNSWIndex = struct {
         layer: usize,
     ) ![]SearchItem {
         const ef = @max(num_closest, 1);
-        const ctx = try self.acquireSearchContext(ef, self.nodes.items.len);
+        const ctx = try self.acquireSearchContext(ef, self.nodeCount());
         const bits = ctx.visited_bits;
         const dirty = ctx.dirty_words;
         var dirty_len: usize = 0;
@@ -2562,16 +2670,29 @@ const HNSWIndex = struct {
             pool[cur].id_flag |= POOL_CHECKED_BIT;
             cur += 1;
 
-            if (layer > self.nodes.items[current_id].level) continue;
-            const connections = self.getConnections(current_id, layer);
+            if (layer > self.nodeLevel(current_id)) continue;
 
             var uv_len: usize = 0;
-            for (connections) |neighbor| {
-                if (bitsetTest(bits, neighbor)) continue;
-                bitsetSet(bits, dirty, &dirty_len, neighbor);
-                if (uv_len < unvisited_buf.len) {
-                    unvisited_buf[uv_len] = neighbor;
-                    uv_len += 1;
+            if (self.is_mmap) {
+                const connections = self.getConnectionsMmap(current_id, layer);
+                for (connections) |nb32| {
+                    const neighbor: usize = nb32;
+                    if (bitsetTest(bits, neighbor)) continue;
+                    bitsetSet(bits, dirty, &dirty_len, neighbor);
+                    if (uv_len < unvisited_buf.len) {
+                        unvisited_buf[uv_len] = neighbor;
+                        uv_len += 1;
+                    }
+                }
+            } else {
+                const connections = self.getConnections(current_id, layer);
+                for (connections) |neighbor| {
+                    if (bitsetTest(bits, neighbor)) continue;
+                    bitsetSet(bits, dirty, &dirty_len, neighbor);
+                    if (uv_len < unvisited_buf.len) {
+                        unvisited_buf[uv_len] = neighbor;
+                        uv_len += 1;
+                    }
                 }
             }
 
@@ -2607,7 +2728,7 @@ const HNSWIndex = struct {
         storage: *const VectorStorage,
     ) ![]SearchItem {
         const ef = @max(num_closest, 1);
-        const ctx = try self.acquireSearchContext(ef, self.nodes.items.len);
+        const ctx = try self.acquireSearchContext(ef, self.nodeCount());
         const visited = ctx.visited;
         const mark = ctx.mark;
         const c_items = ctx.candidates;
@@ -2629,34 +2750,62 @@ const HNSWIndex = struct {
             const current = sortedPopMin(c_items, &c_len);
             if (w_len >= ef and current.distance > sortedWorstDist(w_items, w_len)) break;
 
-            if (layer > self.nodes.items[current.idx].level) continue;
-            const connections = self.getConnections(current.idx, layer);
+            if (layer > self.nodeLevel(current.idx)) continue;
+            if (self.is_mmap) {
+                const connections = self.getConnectionsMmap(current.idx, layer);
+                const pf_count = @min(connections.len, 8);
+                for (connections[0..pf_count]) |nb32| {
+                    const vec = storage.getVector(nb32);
+                    @prefetch(vec.ptr, .{ .rw = .read, .locality = 0, .cache = .data });
+                }
+                for (connections, 0..) |nb32, ci| {
+                    const neighbor: usize = nb32;
+                    if (isVisited(&bloom, visited, neighbor, mark)) continue;
+                    markVisited(&bloom, visited, neighbor, mark);
 
-            const pf_count = @min(connections.len, 8);
-            for (connections[0..pf_count]) |neighbor| {
-                const vec = storage.getVector(neighbor);
-                @prefetch(vec.ptr, .{ .rw = .read, .locality = 0, .cache = .data });
-                @prefetch(@as([*]const u8, @ptrCast(&self.nodes.items[neighbor])), .{ .rw = .read, .locality = 1, .cache = .data });
-            }
+                    if (ci + pf_count < connections.len) {
+                        const ahead = storage.getVector(connections[ci + pf_count]);
+                        @prefetch(ahead.ptr, .{ .rw = .read, .locality = 0, .cache = .data });
+                    }
 
-            for (connections, 0..) |neighbor, ci| {
-                if (isVisited(&bloom, visited, neighbor, mark)) continue;
-                markVisited(&bloom, visited, neighbor, mark);
+                    const qvec = storage.getVector(neighbor);
+                    const dot_i32 = VectorOps.dotI8(query_q8, qvec);
+                    const dist = 1.0 - @as(f32, @floatFromInt(dot_i32)) * INT8_INV_SCALE_SQ;
 
-                if (ci + pf_count < connections.len) {
-                    const ahead_id = connections[ci + pf_count];
-                    const ahead = storage.getVector(ahead_id);
-                    @prefetch(ahead.ptr, .{ .rw = .read, .locality = 0, .cache = .data });
-                    @prefetch(@as([*]const u8, @ptrCast(&self.nodes.items[ahead_id])), .{ .rw = .read, .locality = 1, .cache = .data });
+                    if (w_len < ef or dist < sortedWorstDist(w_items, w_len)) {
+                        sortedInsertDesc(c_items, &c_len, .{ .idx = neighbor, .distance = dist });
+                        sortedInsertAsc(w_items, &w_len, ef, .{ .idx = neighbor, .distance = dist });
+                    }
+                }
+            } else {
+                const connections = self.getConnections(current.idx, layer);
+
+                const pf_count = @min(connections.len, 8);
+                for (connections[0..pf_count]) |neighbor| {
+                    const vec = storage.getVector(neighbor);
+                    @prefetch(vec.ptr, .{ .rw = .read, .locality = 0, .cache = .data });
+                    @prefetch(@as([*]const u8, @ptrCast(&self.nodes.items[neighbor])), .{ .rw = .read, .locality = 1, .cache = .data });
                 }
 
-                const qvec = storage.getVector(neighbor);
-                const dot_i32 = VectorOps.dotI8(query_q8, qvec);
-                const dist = 1.0 - @as(f32, @floatFromInt(dot_i32)) * INT8_INV_SCALE_SQ;
+                for (connections, 0..) |neighbor, ci| {
+                    if (isVisited(&bloom, visited, neighbor, mark)) continue;
+                    markVisited(&bloom, visited, neighbor, mark);
 
-                if (w_len < ef or dist < sortedWorstDist(w_items, w_len)) {
-                    sortedInsertDesc(c_items, &c_len, .{ .idx = neighbor, .distance = dist });
-                    sortedInsertAsc(w_items, &w_len, ef, .{ .idx = neighbor, .distance = dist });
+                    if (ci + pf_count < connections.len) {
+                        const ahead_id = connections[ci + pf_count];
+                        const ahead = storage.getVector(ahead_id);
+                        @prefetch(ahead.ptr, .{ .rw = .read, .locality = 0, .cache = .data });
+                        @prefetch(@as([*]const u8, @ptrCast(&self.nodes.items[ahead_id])), .{ .rw = .read, .locality = 1, .cache = .data });
+                    }
+
+                    const qvec = storage.getVector(neighbor);
+                    const dot_i32 = VectorOps.dotI8(query_q8, qvec);
+                    const dist = 1.0 - @as(f32, @floatFromInt(dot_i32)) * INT8_INV_SCALE_SQ;
+
+                    if (w_len < ef or dist < sortedWorstDist(w_items, w_len)) {
+                        sortedInsertDesc(c_items, &c_len, .{ .idx = neighbor, .distance = dist });
+                        sortedInsertAsc(w_items, &w_len, ef, .{ .idx = neighbor, .distance = dist });
+                    }
                 }
             }
         }
@@ -2812,6 +2961,11 @@ pub const VectorDB = struct {
     // Inline 4-bit FastScan graph accelerator (FWHT + PQ4 dsub=2 + 16-neighbor inline blocks)
     fastscan_index: FastScanIndex,
 
+    // Read-only zero-copy mmap persistence backing (owned here, unmapped last in deinit)
+    read_only: bool,
+    mmap_region: ?[]align(PAGE_ALIGNMENT) u8,
+    mmap_internal_to_external: []const u64,
+
     pub fn init(
         allocator: mem.Allocator,
         dimension: usize,
@@ -2875,27 +3029,36 @@ pub const VectorDB = struct {
             .pq4_codebook = &[_]f32{},
             .pq4_codes = &[_]u8{},
             .fastscan_index = FastScanIndex.initEmpty(allocator),
+            .read_only = false,
+            .mmap_region = null,
+            .mmap_internal_to_external = &[_]u64{},
         };
     }
 
     pub fn deinit(self: *VectorDB) void {
         self.fastscan_index.deinit();
         self.releaseIvfPostings();
-        if (self.ivf_centroids.len > 0) self.allocator.free(self.ivf_centroids);
-        if (self.ivf_offsets.len > 0) self.allocator.free(self.ivf_offsets);
-        if (self.ivf_lengths.len > 0) self.allocator.free(self.ivf_lengths);
-        if (self.quantized_vectors.len > 0) self.allocator.free(self.quantized_vectors);
-        if (self.quantized_scales.len > 0) self.allocator.free(self.quantized_scales);
-        if (self.binary_vectors.len > 0) self.allocator.free(self.binary_vectors);
-        if (self.pq_codebook.len > 0) self.allocator.free(self.pq_codebook);
-        if (self.pq_codes.len > 0) self.allocator.free(self.pq_codes);
-        if (self.pq4_codebook.len > 0) self.allocator.free(self.pq4_codebook);
-        if (self.pq4_codes.len > 0) self.allocator.free(self.pq4_codes);
+        if (!self.read_only) {
+            if (self.ivf_centroids.len > 0) self.allocator.free(self.ivf_centroids);
+            if (self.ivf_offsets.len > 0) self.allocator.free(self.ivf_offsets);
+            if (self.ivf_lengths.len > 0) self.allocator.free(self.ivf_lengths);
+            if (self.quantized_vectors.len > 0) self.allocator.free(self.quantized_vectors);
+            if (self.quantized_scales.len > 0) self.allocator.free(self.quantized_scales);
+            if (self.binary_vectors.len > 0) self.allocator.free(self.binary_vectors);
+            if (self.pq_codebook.len > 0) self.allocator.free(self.pq_codebook);
+            if (self.pq_codes.len > 0) self.allocator.free(self.pq_codes);
+            if (self.pq4_codebook.len > 0) self.allocator.free(self.pq4_codebook);
+            if (self.pq4_codes.len > 0) self.allocator.free(self.pq4_codes);
+        }
         self.internal_to_external.deinit();
         if (self.storage_file_path) |path| self.allocator.free(path);
         self.storage.deinit();
         self.index.deinit();
         self.metadata.deinit();
+        if (self.mmap_region) |region| {
+            std.posix.munmap(region);
+            self.mmap_region = null;
+        }
     }
 
     fn releaseIvfPostings(self: *VectorDB) void {
@@ -2974,6 +3137,7 @@ pub const VectorDB = struct {
     /// only the new range. Lets graph construction run on i8 kernels.
     /// Rows are padded to a multiple of 64 (zero lanes) for clean sdot/vnni loops.
     fn ensureQuantizedCodes(self: *VectorDB) !void {
+        if (self.read_only) return error.ReadOnlyIndex;
         const dim = self.storage.dimension;
         const cdim = (dim + 63) / 64 * 64;
         const count = self.storage.count;
@@ -3050,6 +3214,7 @@ pub const VectorDB = struct {
     }
 
     fn rebuildTurboIndex(self: *VectorDB) !void {
+        if (self.read_only) return error.ReadOnlyIndex;
         if (!self.turbo_enabled) {
             self.turbo_dirty = false;
             return;
@@ -3782,6 +3947,7 @@ pub const VectorDB = struct {
     /// After reordering, a node's graph neighbors tend to be physically adjacent
     /// in memory, dramatically reducing cache misses during HNSW search.
     fn compactGraphLayout(self: *VectorDB) !void {
+        if (self.read_only) return error.ReadOnlyIndex;
         const n = self.storage.count;
         if (n < 2 or self.index.entry_point == null) return;
 
@@ -3941,6 +4107,7 @@ pub const VectorDB = struct {
     }
 
     pub fn addVector(self: *VectorDB, vector: []const f32, metadata: ?std.json.Value) !usize {
+        if (self.read_only) return error.ReadOnlyIndex;
         if (vector.len != self.storage.dimension) return error.InvalidDimension;
 
         const idx = try self.storage.addVector(vector);
@@ -4110,19 +4277,33 @@ pub const VectorDB = struct {
             const dot = VectorOps.dotI8WithBias(query_q8, query_bias, qv[entry * cdim ..][0..cdim]);
             break :blk 1.0 - @as(f32, @floatFromInt(dot)) * (query_scale * qs[entry]);
         };
-        var level: usize = self.index.nodes.items[entry].level;
+        var level: usize = self.index.nodeLevel(entry);
         while (level > 0) : (level -= 1) {
             var changed = true;
             while (changed) {
                 changed = false;
-                const connections = self.index.getConnections(entry, level);
-                for (connections) |neighbor| {
-                    const dot = VectorOps.dotI8WithBias(query_q8, query_bias, qv[neighbor * cdim ..][0..cdim]);
-                    const dist = 1.0 - @as(f32, @floatFromInt(dot)) * (query_scale * qs[neighbor]);
-                    if (dist < entry_dist) {
-                        entry_dist = dist;
-                        entry = neighbor;
-                        changed = true;
+                if (self.index.is_mmap) {
+                    const connections = self.index.getConnectionsMmap(entry, level);
+                    for (connections) |nb32| {
+                        const neighbor: usize = nb32;
+                        const dot = VectorOps.dotI8WithBias(query_q8, query_bias, qv[neighbor * cdim ..][0..cdim]);
+                        const dist = 1.0 - @as(f32, @floatFromInt(dot)) * (query_scale * qs[neighbor]);
+                        if (dist < entry_dist) {
+                            entry_dist = dist;
+                            entry = neighbor;
+                            changed = true;
+                        }
+                    }
+                } else {
+                    const connections = self.index.getConnections(entry, level);
+                    for (connections) |neighbor| {
+                        const dot = VectorOps.dotI8WithBias(query_q8, query_bias, qv[neighbor * cdim ..][0..cdim]);
+                        const dist = 1.0 - @as(f32, @floatFromInt(dot)) * (query_scale * qs[neighbor]);
+                        if (dist < entry_dist) {
+                            entry_dist = dist;
+                            entry = neighbor;
+                            changed = true;
+                        }
                     }
                 }
             }
@@ -4132,7 +4313,7 @@ pub const VectorDB = struct {
         const use_fastscan = self.fastscan_index.isReady() and self.fastscan_index.node_count == self.storage.count and self.fastscan_index.m <= 512;
         const use_flat = self.index.flat0_edges.len > 0 and
             self.index.flat0_stride == self.index.m * 2 and
-            self.index.flat0_lens.len == self.index.nodes.items.len;
+            self.index.flat0_lens.len == self.index.nodeCount();
 
         const all_items = if (use_fastscan) blk: {
             var lut_lo_stack: [4096]u8 align(64) = undefined;
@@ -4753,18 +4934,24 @@ pub const VectorDB = struct {
         const results = if (self.storage.count <= BRUTE_FORCE_THRESHOLD or self.index.entry_point == null)
             try self.searchBruteForce(normalized_query, k)
         else if (self.turbo_enabled and self.storage.count >= self.ivf_min_vectors) blk: {
-            if (self.turbo_dirty) try self.rebuildTurboIndex();
+            if (self.turbo_dirty and !self.read_only) try self.rebuildTurboIndex();
             // Quantized-graph search dominates the IVF scan across the
             // recall range on real datasets; IVF remains the fallback when
             // quantized codes are unavailable.
             if (self.quantized_vectors.len > 0)
                 break :blk try self.searchGraphQuantized(normalized_query, k);
+            if (self.read_only)
+                break :blk try self.searchHnsw(normalized_query, k);
             break :blk try self.searchTurbo(normalized_query, k);
         } else
             try self.searchHnsw(normalized_query, k);
 
         // Translate internal physical IDs → external insertion IDs
-        if (self.internal_to_external.items.len > 0) {
+        if (self.mmap_internal_to_external.len > 0) {
+            for (results) |*r| {
+                r.idx = @intCast(self.mmap_internal_to_external[r.idx]);
+            }
+        } else if (self.internal_to_external.items.len > 0) {
             for (results) |*r| {
                 r.idx = self.internal_to_external.items[r.idx];
             }
@@ -4781,6 +4968,7 @@ pub const VectorDB = struct {
 
     // Batch operations for efficiency
     pub fn addBatch(self: *VectorDB, vectors: []const []const f32) !void {
+        if (self.read_only) return error.ReadOnlyIndex;
         if (vectors.len == 0) return;
         for (vectors) |vector| {
             if (vector.len != self.storage.dimension) return error.InvalidDimension;
@@ -4966,82 +5154,600 @@ pub const VectorDB = struct {
         return results;
     }
 
-    // Persistence
+    // Persistence — single-file 64-byte-aligned zero-copy mmap binary format (.zector)
     pub fn save(self: *VectorDB, path: []const u8) !void {
-        const file = try fs.cwd().createFile(path, .{});
-        defer file.close();
-
-        // Write header
-        try file.writer().writeInt(u32, FILE_MAGIC, .little);
-        try file.writer().writeInt(u32, FILE_VERSION, .little);
-        try file.writer().writeInt(u32, @intCast(self.storage.dimension), .little);
-        try file.writer().writeInt(u32, @intCast(self.storage.count), .little);
-
-        // Write vectors as f32 for portable persistence across storage modes.
-        var tmp_vec: []f32 = &[_]f32{};
-        if (comptime StorageScalar != f32) {
-            tmp_vec = try self.allocator.alloc(f32, self.storage.dimension);
+        const count = self.storage.count;
+        const dim = self.storage.dimension;
+        if (count > std.math.maxInt(u32) or dim > std.math.maxInt(u32)) {
+            return error.IndexTooLarge;
         }
-        defer if (comptime StorageScalar != f32) self.allocator.free(tmp_vec);
 
-        var i: usize = 0;
-        while (i < self.storage.count) : (i += 1) {
-            const vec = self.storage.getVector(i);
-            if (comptime StorageScalar == f32) {
-                try file.writeAll(mem.sliceAsBytes(vec));
+        const has_vectors = count > 0;
+        const has_int8 = count > 0 and self.code_dim > 0 and
+            self.quantized_vectors.len == count * self.code_dim and
+            self.quantized_scales.len == count;
+        const has_bfs_remap = count > 0 and
+            (self.mmap_internal_to_external.len == count or self.internal_to_external.items.len == count);
+        const has_hnsw = count > 0 and self.index.nodeCount() == count;
+        const flat0_stride: usize = if (has_hnsw) self.index.m * 2 else 0;
+        const has_fastscan = count > 0 and self.fastscan_index.isReady() and self.fastscan_index.node_count == count;
+
+        var upper_slot_count: u64 = 0;
+        var upper_edge_count: u64 = 0;
+        if (has_hnsw) {
+            if (self.index.is_mmap) {
+                upper_slot_count = if (self.index.mmap_upper_offsets.len > 0)
+                    @intCast(self.index.mmap_upper_offsets.len - 1)
+                else
+                    0;
+                upper_edge_count = @intCast(self.index.mmap_upper_edges.len);
             } else {
-                for (vec, 0..) |v, d| {
-                    tmp_vec[d] = VectorOps.toF32(v);
+                for (0..count) |u| {
+                    const lvl: usize = self.index.nodes.items[u].level;
+                    upper_slot_count += lvl;
+                    for (1..lvl + 1) |l| {
+                        upper_edge_count += self.index.getConnections(u, l).len;
+                    }
                 }
-                try file.writeAll(mem.sliceAsBytes(tmp_vec));
+            }
+            if (upper_slot_count >= persistence.UPPER_SLOT_NONE) return error.IndexTooLarge;
+        }
+
+        // Plan section directory
+        var sections: [persistence.MAX_SECTIONS]persistence.SectionEntry = undefined;
+        var sec_len: usize = 0;
+        const addSec = struct {
+            fn call(list: *[persistence.MAX_SECTIONS]persistence.SectionEntry, len: *usize, kind: persistence.SectionKind, byte_len: u64) void {
+                list[len.*] = .{
+                    .kind = @intFromEnum(kind),
+                    .flags = 0,
+                    .offset = 0,
+                    .byte_len = byte_len,
+                    .checksum = 0,
+                };
+                len.* += 1;
+            }
+        }.call;
+
+        if (has_vectors) {
+            addSec(&sections, &sec_len, .vectors, @as(u64, count) * @as(u64, dim) * @sizeOf(StorageScalar));
+        }
+        if (has_int8) {
+            addSec(&sections, &sec_len, .quantized_vectors, @as(u64, count) * @as(u64, self.code_dim) * @sizeOf(i8));
+            addSec(&sections, &sec_len, .quantized_scales, @as(u64, count) * @sizeOf(f32));
+        }
+        if (has_bfs_remap) {
+            addSec(&sections, &sec_len, .internal_to_external, @as(u64, count) * @sizeOf(u64));
+        }
+        if (has_hnsw) {
+            addSec(&sections, &sec_len, .node_levels, @as(u64, count));
+            addSec(&sections, &sec_len, .flat0_edges, @as(u64, count) * @as(u64, flat0_stride) * @sizeOf(u32));
+            addSec(&sections, &sec_len, .flat0_lens, @as(u64, count) * @sizeOf(u32));
+            if (upper_slot_count > 0) {
+                addSec(&sections, &sec_len, .upper_node_slot, @as(u64, count) * @sizeOf(u32));
+                addSec(&sections, &sec_len, .upper_offsets, (upper_slot_count + 1) * @sizeOf(u64));
+                if (upper_edge_count > 0) {
+                    addSec(&sections, &sec_len, .upper_edges, upper_edge_count * @sizeOf(u32));
+                }
             }
         }
+        if (has_fastscan) {
+            const fs_idx = &self.fastscan_index;
+            addSec(&sections, &sec_len, .fs_signs1, @as(u64, fs_idx.signs1.len) * @sizeOf(f32));
+            addSec(&sections, &sec_len, .fs_signs2, @as(u64, fs_idx.signs2.len) * @sizeOf(f32));
+            addSec(&sections, &sec_len, .fs_codebook, @as(u64, fs_idx.codebook.len) * @sizeOf(f32));
+            addSec(&sections, &sec_len, .fs_node_codes, @as(u64, fs_idx.node_codes.len));
+            addSec(&sections, &sec_len, .fs_node_block_offsets, @as(u64, fs_idx.node_block_offsets.len) * @sizeOf(u32));
+            addSec(&sections, &sec_len, .fs_node_block_counts, @as(u64, fs_idx.node_block_counts.len));
+            addSec(&sections, &sec_len, .fs_arena, @as(u64, fs_idx.arena.len));
+        }
 
-        // Write index structure
-        // ... (implement index serialization)
+        const active_sections = sections[0..sec_len];
+        const header_table_bytes: u64 = @sizeOf(persistence.FileHeader) + @as(u64, sec_len) * @sizeOf(persistence.SectionEntry);
+        const data_start: u64 = persistence.alignUp64(header_table_bytes);
+        var cursor: u64 = data_start;
+        for (active_sections) |*entry| {
+            entry.offset = cursor;
+            cursor = persistence.alignUp64(cursor + entry.byte_len);
+        }
+        const total_file_size: u64 = cursor + @sizeOf(persistence.FileFooter);
+
+        // Crash-safe atomic write: sibling temp file -> write -> fsync -> atomic rename
+        var tmp = try persistence.createTempSibling(self.allocator, path);
+        defer self.allocator.free(tmp.path);
+        var tmp_closed = false;
+        var committed = false;
+        errdefer {
+            if (!tmp_closed) tmp.file.close();
+            if (!committed) fs.cwd().deleteFile(tmp.path) catch {};
+        }
+
+        try tmp.file.seekTo(data_start);
+
+        for (active_sections) |*entry| {
+            var sw = persistence.SectionWriter.init(tmp.file);
+            const kind: persistence.SectionKind = @enumFromInt(entry.kind);
+
+            switch (kind) {
+                .vectors => {
+                    const vec_bytes = dim * @sizeOf(StorageScalar);
+                    if (self.storage.use_slabs) {
+                        var remaining = count;
+                        for (self.storage.slabs.items) |slab| {
+                            const take = @min(remaining, self.storage.slab_capacity_vectors);
+                            if (take == 0) break;
+                            try sw.writeAll(slab[0 .. take * vec_bytes]);
+                            remaining -= take;
+                        }
+                    } else {
+                        try sw.writeAll(self.storage.data[0 .. count * vec_bytes]);
+                    }
+                },
+                .quantized_vectors => {
+                    try sw.writeAll(mem.sliceAsBytes(self.quantized_vectors));
+                },
+                .quantized_scales => {
+                    try sw.writeAll(mem.sliceAsBytes(self.quantized_scales));
+                },
+                .internal_to_external => {
+                    if (self.mmap_internal_to_external.len == count) {
+                        try sw.writeAll(mem.sliceAsBytes(self.mmap_internal_to_external));
+                    } else if (comptime @sizeOf(usize) == @sizeOf(u64)) {
+                        try sw.writeAll(mem.sliceAsBytes(self.internal_to_external.items[0..count]));
+                    } else {
+                        var chunk: [4096]u64 = undefined;
+                        var idx: usize = 0;
+                        while (idx < count) {
+                            const take = @min(chunk.len, count - idx);
+                            for (0..take) |j| chunk[j] = @intCast(self.internal_to_external.items[idx + j]);
+                            try sw.writeAll(mem.sliceAsBytes(chunk[0..take]));
+                            idx += take;
+                        }
+                    }
+                },
+                .node_levels => {
+                    if (self.index.is_mmap) {
+                        try sw.writeAll(self.index.mmap_node_levels);
+                    } else {
+                        var chunk: [4096]u8 = undefined;
+                        var idx: usize = 0;
+                        while (idx < count) {
+                            const take = @min(chunk.len, count - idx);
+                            for (0..take) |j| chunk[j] = self.index.nodes.items[idx + j].level;
+                            try sw.writeAll(chunk[0..take]);
+                            idx += take;
+                        }
+                    }
+                },
+                .flat0_edges => {
+                    if (self.index.flat0_edges.len == count * flat0_stride and self.index.flat0_stride == flat0_stride) {
+                        try sw.writeAll(mem.sliceAsBytes(self.index.flat0_edges));
+                    } else {
+                        var row_stack: [512]u32 = undefined;
+                        var row_heap: []u32 = &[_]u32{};
+                        defer if (row_heap.len > 0) self.allocator.free(row_heap);
+                        const row = if (flat0_stride <= row_stack.len)
+                            row_stack[0..flat0_stride]
+                        else blk: {
+                            row_heap = try self.allocator.alloc(u32, flat0_stride);
+                            break :blk row_heap;
+                        };
+                        for (0..count) |u| {
+                            const conns = self.index.getConnections(u, 0);
+                            const take = @min(conns.len, flat0_stride);
+                            for (0..take) |j| row[j] = @intCast(conns[j]);
+                            if (take < flat0_stride) @memset(row[take..flat0_stride], 0);
+                            try sw.writeAll(mem.sliceAsBytes(row));
+                        }
+                    }
+                },
+                .flat0_lens => {
+                    if (self.index.flat0_lens.len == count and self.index.flat0_stride == flat0_stride) {
+                        try sw.writeAll(mem.sliceAsBytes(self.index.flat0_lens));
+                    } else {
+                        var chunk: [4096]u32 = undefined;
+                        var idx: usize = 0;
+                        while (idx < count) {
+                            const take = @min(chunk.len, count - idx);
+                            for (0..take) |j| {
+                                chunk[j] = @intCast(@min(self.index.getConnections(idx + j, 0).len, flat0_stride));
+                            }
+                            try sw.writeAll(mem.sliceAsBytes(chunk[0..take]));
+                            idx += take;
+                        }
+                    }
+                },
+                .upper_node_slot => {
+                    if (self.index.is_mmap) {
+                        try sw.writeAll(mem.sliceAsBytes(self.index.mmap_upper_node_slot));
+                    } else {
+                        var chunk: [4096]u32 = undefined;
+                        var running_slot: u32 = 0;
+                        var idx: usize = 0;
+                        while (idx < count) {
+                            const take = @min(chunk.len, count - idx);
+                            for (0..take) |j| {
+                                const lvl = self.index.nodes.items[idx + j].level;
+                                if (lvl == 0) {
+                                    chunk[j] = persistence.UPPER_SLOT_NONE;
+                                } else {
+                                    chunk[j] = running_slot;
+                                    running_slot += lvl;
+                                }
+                            }
+                            try sw.writeAll(mem.sliceAsBytes(chunk[0..take]));
+                            idx += take;
+                        }
+                    }
+                },
+                .upper_offsets => {
+                    if (self.index.is_mmap) {
+                        try sw.writeAll(mem.sliceAsBytes(self.index.mmap_upper_offsets));
+                    } else {
+                        var chunk: [4096]u64 = undefined;
+                        var fill: usize = 0;
+                        var running_edge: u64 = 0;
+                        for (0..count) |u| {
+                            const lvl: usize = self.index.nodes.items[u].level;
+                            for (1..lvl + 1) |l| {
+                                chunk[fill] = running_edge;
+                                fill += 1;
+                                if (fill == chunk.len) {
+                                    try sw.writeAll(mem.sliceAsBytes(&chunk));
+                                    fill = 0;
+                                }
+                                running_edge += self.index.getConnections(u, l).len;
+                            }
+                        }
+                        chunk[fill] = running_edge;
+                        fill += 1;
+                        try sw.writeAll(mem.sliceAsBytes(chunk[0..fill]));
+                    }
+                },
+                .upper_edges => {
+                    if (self.index.is_mmap) {
+                        try sw.writeAll(mem.sliceAsBytes(self.index.mmap_upper_edges));
+                    } else {
+                        var chunk: [4096]u32 = undefined;
+                        var fill: usize = 0;
+                        for (0..count) |u| {
+                            const lvl: usize = self.index.nodes.items[u].level;
+                            for (1..lvl + 1) |l| {
+                                const conns = self.index.getConnections(u, l);
+                                for (conns) |nb| {
+                                    chunk[fill] = @intCast(nb);
+                                    fill += 1;
+                                    if (fill == chunk.len) {
+                                        try sw.writeAll(mem.sliceAsBytes(&chunk));
+                                        fill = 0;
+                                    }
+                                }
+                            }
+                        }
+                        if (fill > 0) {
+                            try sw.writeAll(mem.sliceAsBytes(chunk[0..fill]));
+                        }
+                    }
+                },
+                .fs_signs1 => try sw.writeAll(mem.sliceAsBytes(self.fastscan_index.signs1)),
+                .fs_signs2 => try sw.writeAll(mem.sliceAsBytes(self.fastscan_index.signs2)),
+                .fs_codebook => try sw.writeAll(mem.sliceAsBytes(self.fastscan_index.codebook)),
+                .fs_node_codes => try sw.writeAll(self.fastscan_index.node_codes),
+                .fs_node_block_offsets => try sw.writeAll(mem.sliceAsBytes(self.fastscan_index.node_block_offsets)),
+                .fs_node_block_counts => try sw.writeAll(self.fastscan_index.node_block_counts),
+                .fs_arena => try sw.writeAll(self.fastscan_index.arena),
+            }
+
+            std.debug.assert(sw.written == entry.byte_len);
+            entry.checksum = sw.finish();
+            try persistence.writeAlignPad(tmp.file, entry.byte_len);
+        }
+
+        const flags = persistence.HeaderFlags{
+            .has_hnsw = has_hnsw,
+            .has_int8 = has_int8,
+            .has_fastscan = has_fastscan,
+            .has_bfs_remap = has_bfs_remap,
+            .is_built = !self.turbo_dirty,
+            .turbo_enabled = self.turbo_enabled,
+            .has_entry_point = self.index.entry_point != null,
+        };
+
+        var hdr = persistence.FileHeader{
+            .magic = persistence.MAGIC,
+            .version = persistence.FORMAT_VERSION,
+            .header_size = @sizeOf(persistence.FileHeader),
+            .flags = @bitCast(flags),
+            .storage_scalar = @intFromEnum(currentStorageScalarKind()),
+            .metric = @intFromEnum(persistence.MetricKind.cosine),
+            .max_level = self.index.max_level,
+            .reserved0 = 0,
+            .section_count = @intCast(sec_len),
+            .dimension = @intCast(dim),
+            .code_dim = if (has_int8) @intCast(self.code_dim) else 0,
+            .count = @intCast(count),
+            .file_size = total_file_size,
+            .entry_point = if (self.index.entry_point) |ep| @intCast(ep) else 0,
+            .hnsw_m = @intCast(self.index.m),
+            .hnsw_ef_construction = @intCast(self.index.ef_construction),
+            .search_ef = @intCast(self.search_ef),
+            .ivf_min_vectors = @intCast(self.ivf_min_vectors),
+            .flat0_stride = @intCast(flat0_stride),
+            .fs_rot_dim = if (has_fastscan) @intCast(self.fastscan_index.rot_dim) else 0,
+            .fs_m = if (has_fastscan) @intCast(self.fastscan_index.m) else 0,
+            .fs_bytes_per_block = if (has_fastscan) @intCast(self.fastscan_index.bytes_per_block) else 0,
+            .fs_inv_sqrt_rot = if (has_fastscan) self.fastscan_index.inv_sqrt_rot else 1.0,
+            .reserved1 = 0,
+            .upper_slot_count = upper_slot_count,
+            .upper_edge_count = upper_edge_count,
+            .header_checksum = 0,
+            .reserved2 = 0,
+        };
+        hdr.header_checksum = persistence.computeHeaderChecksum(&hdr, active_sections);
+
+        const footer = persistence.FileFooter{
+            .magic = persistence.FOOTER_MAGIC,
+            .file_size = total_file_size,
+            .header_checksum = hdr.header_checksum,
+            .section_count = hdr.section_count,
+            .version = hdr.version,
+            .reserved = .{0} ** 32,
+        };
+        try tmp.file.writeAll(mem.asBytes(&footer));
+
+        // Finalize header + section table at offset 0
+        try tmp.file.seekTo(0);
+        try tmp.file.writeAll(mem.asBytes(&hdr));
+        if (active_sections.len > 0) {
+            try tmp.file.writeAll(mem.sliceAsBytes(active_sections));
+        }
+        try persistence.writeAlignPad(tmp.file, header_table_bytes);
+
+        try tmp.file.sync();
+        tmp.file.close();
+        tmp_closed = true;
+
+        try fs.cwd().rename(tmp.path, path);
+        committed = true;
+        persistence.syncParentDir(path);
     }
 
+    /// Zero-copy read-only mmap loader. Maps the entire `.zector` file with MAP_PRIVATE
+    /// and binds all SIMD-hot arrays directly from 64-byte-aligned sections without copying.
     pub fn load(allocator: mem.Allocator, path: []const u8) !VectorDB {
         const file = try fs.cwd().openFile(path, .{});
         defer file.close();
-        var reader = file.reader();
 
-        // Read header (supports both legacy and versioned formats)
-        const first = try reader.readInt(u32, .little);
-        var dimension_u32: u32 = undefined;
-        var count_u32: u32 = undefined;
+        const stat = try file.stat();
+        const min_size = @sizeOf(persistence.FileHeader) + @sizeOf(persistence.FileFooter);
+        if (stat.size < min_size or stat.size > std.math.maxInt(usize)) {
+            return error.CorruptFile;
+        }
+        const file_size: usize = @intCast(stat.size);
 
-        if (first == FILE_MAGIC) {
-            const version = try reader.readInt(u32, .little);
-            if (version != FILE_VERSION) return error.UnsupportedFormatVersion;
-            dimension_u32 = try reader.readInt(u32, .little);
-            count_u32 = try reader.readInt(u32, .little);
-        } else {
-            dimension_u32 = first;
-            count_u32 = try reader.readInt(u32, .little);
+        const region = try std.posix.mmap(
+            null,
+            file_size,
+            std.posix.PROT.READ,
+            std.posix.MAP{ .TYPE = .PRIVATE },
+            file.handle,
+            0,
+        );
+        errdefer std.posix.munmap(region);
+
+        const validated = try persistence.validateMappedFile(region, currentStorageScalarKind());
+        const hdr = validated.header;
+        const flags: persistence.HeaderFlags = @bitCast(hdr.flags);
+
+        if (hdr.count > std.math.maxInt(u32)) return error.CorruptFile;
+        if (hdr.hnsw_m == 0) return error.CorruptFile;
+        const dim: usize = @intCast(hdr.dimension);
+        const count: usize = @intCast(hdr.count);
+        if (flags.has_entry_point and (count == 0 or hdr.entry_point >= hdr.count)) {
+            return error.CorruptFile;
         }
 
-        const dimension: usize = @intCast(dimension_u32);
-        const count: usize = @intCast(count_u32);
-
-        // Initialize database
-        var db = try VectorDB.init(allocator, dimension, .{
-            .initial_capacity = count,
-        });
-        errdefer db.deinit();
-
-        const vector = try allocator.alloc(f32, dimension);
-        defer allocator.free(vector);
-        const vector_bytes = mem.sliceAsBytes(vector);
-
-        var i: usize = 0;
-        while (i < count) : (i += 1) {
-            const bytes_read = try reader.readAll(vector_bytes);
-            if (bytes_read != vector_bytes.len) return error.CorruptFile;
-            _ = try db.addVector(vector, null);
+        // 1. Vectors section
+        var empty_aligned: [0]u8 align(VECTOR_ALIGNMENT) = .{};
+        var vectors_data: []align(VECTOR_ALIGNMENT) u8 = &empty_aligned;
+        if (count > 0) {
+            const sec = validated.findSection(.vectors) orelse return error.CorruptFile;
+            const vec_stride = std.math.mul(u64, hdr.dimension, @sizeOf(StorageScalar)) catch return error.CorruptFile;
+            const expected_bytes = std.math.mul(u64, hdr.count, vec_stride) catch return error.CorruptFile;
+            if (sec.byte_len != expected_bytes) return error.CorruptFile;
+            vectors_data = try persistence.mapAligned64(u8, region, sec);
         }
 
-        return db;
+        // 2. Quantized int8 codes + scales
+        var q_vecs: []i8 = &[_]i8{};
+        var q_scales: []f32 = &[_]f32{};
+        var code_dim: usize = 0;
+        if (flags.has_int8) {
+            if (count == 0 or hdr.code_dim < hdr.dimension) return error.CorruptFile;
+            const qv_sec = validated.findSection(.quantized_vectors) orelse return error.CorruptFile;
+            const qs_sec = validated.findSection(.quantized_scales) orelse return error.CorruptFile;
+            const exp_qv = std.math.mul(u64, hdr.count, hdr.code_dim) catch return error.CorruptFile;
+            const exp_qs = std.math.mul(u64, hdr.count, @sizeOf(f32)) catch return error.CorruptFile;
+            if (qv_sec.byte_len != exp_qv or qs_sec.byte_len != exp_qs) return error.CorruptFile;
+            q_vecs = try persistence.mapSlice(i8, region, qv_sec);
+            q_scales = try persistence.mapSlice(f32, region, qs_sec);
+            code_dim = @intCast(hdr.code_dim);
+        }
+
+        // 3. External ID remap table
+        var mmap_ext: []const u64 = &[_]u64{};
+        if (flags.has_bfs_remap) {
+            if (count == 0) return error.CorruptFile;
+            const ext_sec = validated.findSection(.internal_to_external) orelse return error.CorruptFile;
+            const exp_ext = std.math.mul(u64, hdr.count, @sizeOf(u64)) catch return error.CorruptFile;
+            if (ext_sec.byte_len != exp_ext) return error.CorruptFile;
+            mmap_ext = try persistence.mapSliceConst(u64, region, ext_sec);
+        }
+
+        // 4. HNSW graph (node levels, flat layer 0, upper-layer CSR)
+        var index = HNSWIndex.init(allocator, @intCast(hdr.hnsw_m), @intCast(hdr.hnsw_ef_construction));
+        index.is_mmap = true;
+        index.max_level = hdr.max_level;
+        index.entry_point = if (flags.has_entry_point) @intCast(hdr.entry_point) else null;
+
+        if (flags.has_hnsw and count > 0) {
+            const expected_stride = std.math.mul(u64, hdr.hnsw_m, 2) catch return error.CorruptFile;
+            if (hdr.flat0_stride != expected_stride) return error.CorruptFile;
+
+            const lvl_sec = validated.findSection(.node_levels) orelse return error.CorruptFile;
+            const f0e_sec = validated.findSection(.flat0_edges) orelse return error.CorruptFile;
+            const f0l_sec = validated.findSection(.flat0_lens) orelse return error.CorruptFile;
+
+            const exp_f0e_elems = std.math.mul(u64, hdr.count, hdr.flat0_stride) catch return error.CorruptFile;
+            const exp_f0e = std.math.mul(u64, exp_f0e_elems, @sizeOf(u32)) catch return error.CorruptFile;
+            const exp_f0l = std.math.mul(u64, hdr.count, @sizeOf(u32)) catch return error.CorruptFile;
+            if (lvl_sec.byte_len != hdr.count or f0e_sec.byte_len != exp_f0e or f0l_sec.byte_len != exp_f0l) {
+                return error.CorruptFile;
+            }
+
+            index.mmap_node_count = count;
+            index.mmap_node_levels = try persistence.mapSliceConst(u8, region, lvl_sec);
+            index.flat0_edges = try persistence.mapSlice(u32, region, f0e_sec);
+            index.flat0_lens = try persistence.mapSlice(u32, region, f0l_sec);
+            index.flat0_stride = @intCast(hdr.flat0_stride);
+
+            if (hdr.upper_slot_count > 0) {
+                if (hdr.upper_slot_count >= persistence.UPPER_SLOT_NONE) return error.CorruptFile;
+                const slot_sec = validated.findSection(.upper_node_slot) orelse return error.CorruptFile;
+                const off_sec = validated.findSection(.upper_offsets) orelse return error.CorruptFile;
+
+                const exp_slot = std.math.mul(u64, hdr.count, @sizeOf(u32)) catch return error.CorruptFile;
+                const exp_off = std.math.mul(u64, hdr.upper_slot_count + 1, @sizeOf(u64)) catch return error.CorruptFile;
+                if (slot_sec.byte_len != exp_slot or off_sec.byte_len != exp_off) return error.CorruptFile;
+
+                index.mmap_upper_node_slot = try persistence.mapSliceConst(u32, region, slot_sec);
+                index.mmap_upper_offsets = try persistence.mapSliceConst(u64, region, off_sec);
+                if (index.mmap_upper_offsets[0] != 0 or index.mmap_upper_offsets[@intCast(hdr.upper_slot_count)] != hdr.upper_edge_count) {
+                    return error.CorruptFile;
+                }
+
+                if (hdr.upper_edge_count > 0) {
+                    const edge_sec = validated.findSection(.upper_edges) orelse return error.CorruptFile;
+                    const exp_edges = std.math.mul(u64, hdr.upper_edge_count, @sizeOf(u32)) catch return error.CorruptFile;
+                    if (edge_sec.byte_len != exp_edges) return error.CorruptFile;
+                    index.mmap_upper_edges = try persistence.mapSliceConst(u32, region, edge_sec);
+                }
+            }
+        }
+
+        // 5. FastScan PQ4 inline graph accelerator
+        var fs_idx = FastScanIndex.initEmpty(allocator);
+        if (flags.has_fastscan) {
+            if (count == 0) return error.CorruptFile;
+            if (hdr.fs_rot_dim < 16 or !std.math.isPowerOfTwo(hdr.fs_rot_dim) or hdr.fs_rot_dim < hdr.dimension) {
+                return error.CorruptFile;
+            }
+            if (hdr.fs_m != hdr.fs_rot_dim / 2 or (hdr.fs_m % 8) != 0) return error.CorruptFile;
+            const half_m: u64 = hdr.fs_m / 2;
+            const expected_bpb: u64 = 64 + half_m * 16;
+            if (hdr.fs_bytes_per_block != expected_bpb or (expected_bpb % 64) != 0) return error.CorruptFile;
+
+            const s1_sec = validated.findSection(.fs_signs1) orelse return error.CorruptFile;
+            const s2_sec = validated.findSection(.fs_signs2) orelse return error.CorruptFile;
+            const cb_sec = validated.findSection(.fs_codebook) orelse return error.CorruptFile;
+            const nc_sec = validated.findSection(.fs_node_codes) orelse return error.CorruptFile;
+            const bo_sec = validated.findSection(.fs_node_block_offsets) orelse return error.CorruptFile;
+            const bc_sec = validated.findSection(.fs_node_block_counts) orelse return error.CorruptFile;
+            const ar_sec = validated.findSection(.fs_arena) orelse return error.CorruptFile;
+
+            const exp_signs = std.math.mul(u64, hdr.fs_rot_dim, @sizeOf(f32)) catch return error.CorruptFile;
+            const exp_cb = std.math.mul(u64, @as(u64, hdr.fs_m) * 32, @sizeOf(f32)) catch return error.CorruptFile;
+            const exp_nc = std.math.mul(u64, hdr.count, half_m) catch return error.CorruptFile;
+            const exp_bo = std.math.mul(u64, hdr.count, @sizeOf(u32)) catch return error.CorruptFile;
+
+            if (s1_sec.byte_len != exp_signs or
+                s2_sec.byte_len != exp_signs or
+                cb_sec.byte_len != exp_cb or
+                nc_sec.byte_len != exp_nc or
+                bo_sec.byte_len != exp_bo or
+                bc_sec.byte_len != hdr.count or
+                ar_sec.byte_len == 0 or
+                (ar_sec.byte_len % expected_bpb) != 0)
+            {
+                return error.CorruptFile;
+            }
+
+            fs_idx = .{
+                .allocator = allocator,
+                .dim = dim,
+                .rot_dim = @intCast(hdr.fs_rot_dim),
+                .m = @intCast(hdr.fs_m),
+                .bytes_per_block = @intCast(hdr.fs_bytes_per_block),
+                .node_count = count,
+                .signs1 = try persistence.mapSlice(f32, region, s1_sec),
+                .signs2 = try persistence.mapSlice(f32, region, s2_sec),
+                .inv_sqrt_rot = hdr.fs_inv_sqrt_rot,
+                .codebook = try persistence.mapAligned64(f32, region, cb_sec),
+                .node_codes = try persistence.mapSlice(u8, region, nc_sec),
+                .node_block_offsets = try persistence.mapSlice(u32, region, bo_sec),
+                .node_block_counts = try persistence.mapSlice(u8, region, bc_sec),
+                .arena = try persistence.mapAligned64(u8, region, ar_sec),
+                .borrowed = true,
+            };
+        }
+
+        const storage = VectorStorage.initBorrowed(allocator, dim, count, vectors_data);
+
+        return VectorDB{
+            .allocator = allocator,
+            .storage = storage,
+            .index = index,
+            .metadata = std.AutoHashMap(usize, std.json.Value).init(allocator),
+            .search_ef = @max(@as(usize, hdr.search_ef), 1),
+            .turbo_enabled = flags.turbo_enabled,
+            .turbo_dirty = !flags.is_built,
+            .ivf_scan_enabled = false,
+            .ivf_min_vectors = @intCast(hdr.ivf_min_vectors),
+            .ivf_nlist = 0,
+            .ivf_probes = IVF_DEFAULT_PROBES,
+            .ivf_rerank_factor = 8,
+            .ivf_centroids = &[_]f32{},
+            .ivf_offsets = &[_]usize{},
+            .ivf_lengths = &[_]usize{},
+            .ivf_postings = &[_]usize{},
+            .ivf_postings_mmap = null,
+            .ivf_postings_file = null,
+            .ivf_postings_path = null,
+            .ivf_postings_is_mmap = false,
+            .quantized_vectors = q_vecs,
+            .quantized_scales = q_scales,
+            .code_dim = code_dim,
+            .binary_vectors = &[_]u64{},
+            .binary_words_per_vec = (dim + 63) / 64,
+            .storage_file_path = null,
+            .internal_to_external = std.ArrayList(usize).init(allocator),
+            .pq_m = 0,
+            .pq_dsub = 0,
+            .pq_ksub = 256,
+            .pq_codebook = &[_]f32{},
+            .pq_codes = &[_]u8{},
+            .pq4_m = 0,
+            .pq4_dsub = 0,
+            .pq4_codebook = &[_]f32{},
+            .pq4_codes = &[_]u8{},
+            .fastscan_index = fs_idx,
+            .read_only = true,
+            .mmap_region = region,
+            .mmap_internal_to_external = mmap_ext,
+        };
+    }
+
+    /// Optional full-file integrity scrub: verifies every section's Wyhash64 checksum.
+    pub fn verifyChecksum(self: *const VectorDB) !void {
+        const region = self.mmap_region orelse return;
+        const validated = try persistence.validateMappedFile(region, currentStorageScalarKind());
+        for (validated.sections) |entry| {
+            const off: usize = @intCast(entry.offset);
+            const len: usize = @intCast(entry.byte_len);
+            if (persistence.hashBytes(region[off .. off + len]) != entry.checksum) {
+                return error.CorruptFile;
+            }
+        }
     }
 
     /// Update the search ef parameter (controls quality vs speed during queries).
@@ -5389,8 +6095,319 @@ test "SIMD dotI8 and dotI8WithBias match scalar exactly" {
     }
 }
 
+test "mmap save/load roundtrip: empty index" {
+    const allocator = std.testing.allocator;
+    const path = "test_mmap_empty.zector";
+    defer fs.cwd().deleteFile(path) catch {};
+
+    var db = try VectorDB.init(allocator, 32, .{ .initial_capacity = 16 });
+    defer db.deinit();
+
+    try db.save(path);
+
+    var loaded = try VectorDB.load(allocator, path);
+    defer loaded.deinit();
+
+    try std.testing.expect(loaded.read_only);
+    try std.testing.expectEqual(@as(usize, 32), loaded.storage.dimension);
+    try std.testing.expectEqual(@as(usize, 0), loaded.storage.count);
+    try loaded.verifyChecksum();
+
+    var q = [_]f32{0.0} ** 32;
+    q[0] = 1.0;
+    const res = try loaded.search(&q, 5);
+    defer allocator.free(res);
+    try std.testing.expectEqual(@as(usize, 0), res.len);
+
+    // Mutating read-only empty index fails cleanly
+    try std.testing.expectError(error.ReadOnlyIndex, loaded.addVector(&q, null));
+}
+
+test "mmap save/load roundtrip: built FastScan + HNSW exact top-k identity" {
+    const allocator = std.testing.allocator;
+    const path = "test_mmap_fastscan.zector";
+    const path2 = "test_mmap_fastscan_resave.zector";
+    defer fs.cwd().deleteFile(path) catch {};
+    defer fs.cwd().deleteFile(path2) catch {};
+
+    const dim: usize = 64;
+    const n: usize = 700;
+    var db = try VectorDB.init(allocator, dim, .{
+        .initial_capacity = n,
+        .index_m = 16,
+        .index_ef_construction = 80,
+        .enable_turbo = true,
+        .ivf_min_vectors = 600,
+    });
+    defer db.deinit();
+
+    var rng = std.Random.DefaultPrng.init(0x5A435452);
+    const raw = try allocator.alloc([dim]f32, n);
+    defer allocator.free(raw);
+    const slices = try allocator.alloc([]const f32, n);
+    defer allocator.free(slices);
+    for (0..n) |i| {
+        for (0..dim) |d| raw[i][d] = rng.random().float(f32) * 2.0 - 1.0;
+        slices[i] = &raw[i];
+    }
+
+    try db.addBatch(slices);
+    try db.rebuildTurboIndex();
+    try std.testing.expect(db.fastscan_index.isReady());
+    db.setSearchEf(96);
+
+    // Collect reference single + batch search results before save
+    const nq: usize = 16;
+    const queries = try allocator.alloc([dim]f32, nq);
+    defer allocator.free(queries);
+    const q_slices = try allocator.alloc([]const f32, nq);
+    defer allocator.free(q_slices);
+    for (0..nq) |qi| {
+        for (0..dim) |d| queries[qi][d] = rng.random().float(f32) * 2.0 - 1.0;
+        q_slices[qi] = &queries[qi];
+    }
+
+    const before_batch = try db.searchBatch(q_slices, 10);
+    defer {
+        for (before_batch) |r| allocator.free(r);
+        allocator.free(before_batch);
+    }
+
+    try db.save(path);
+
+    var loaded = try VectorDB.load(allocator, path);
+    defer loaded.deinit();
+
+    try std.testing.expect(loaded.read_only);
+    try std.testing.expect(loaded.fastscan_index.isReady());
+    try std.testing.expect(loaded.index.is_mmap);
+    try std.testing.expect(loaded.storage.borrowed);
+    try std.testing.expectEqual(db.storage.count, loaded.storage.count);
+    try std.testing.expectEqual(db.storage.dimension, loaded.storage.dimension);
+    try std.testing.expectEqual(db.search_ef, loaded.search_ef);
+    try loaded.verifyChecksum();
+
+    // Verify 64-byte alignment of SIMD-hot mmap views
+    try std.testing.expectEqual(@as(usize, 0), @intFromPtr(loaded.storage.data.ptr) % 64);
+    try std.testing.expectEqual(@as(usize, 0), @intFromPtr(loaded.fastscan_index.codebook.ptr) % 64);
+    try std.testing.expectEqual(@as(usize, 0), @intFromPtr(loaded.fastscan_index.arena.ptr) % 64);
+
+    // Exact top-k identity for single queries
+    for (0..nq) |qi| {
+        const after = try loaded.search(&queries[qi], 10);
+        defer allocator.free(after);
+        try std.testing.expectEqual(before_batch[qi].len, after.len);
+        for (before_batch[qi], after) |exp, act| {
+            try std.testing.expectEqual(exp.idx, act.idx);
+            try std.testing.expectApproxEqAbs(exp.distance, act.distance, 1e-6);
+        }
+    }
+
+    // Exact top-k identity for batch search
+    const after_batch = try loaded.searchBatch(q_slices, 10);
+    defer {
+        for (after_batch) |r| allocator.free(r);
+        allocator.free(after_batch);
+    }
+    for (0..nq) |qi| {
+        try std.testing.expectEqual(before_batch[qi].len, after_batch[qi].len);
+        for (before_batch[qi], after_batch[qi]) |exp, act| {
+            try std.testing.expectEqual(exp.idx, act.idx);
+            try std.testing.expectApproxEqAbs(exp.distance, act.distance, 1e-6);
+        }
+    }
+
+    // Also verify HNSW fallback path (turbo disabled) works on mmap-loaded index
+    loaded.setSearchEf(64);
+    loaded.turbo_enabled = false;
+    const hnsw_res = try loaded.search(&queries[0], 10);
+    defer allocator.free(hnsw_res);
+    try std.testing.expectEqual(@as(usize, 10), hnsw_res.len);
+    loaded.turbo_enabled = true;
+    loaded.setSearchEf(96);
+
+    // Re-saving an mmap-loaded index produces identical searchable output
+    try loaded.save(path2);
+    var reloaded = try VectorDB.load(allocator, path2);
+    defer reloaded.deinit();
+    try reloaded.verifyChecksum();
+    const res2 = try reloaded.search(&queries[0], 10);
+    defer allocator.free(res2);
+    try std.testing.expectEqual(before_batch[0].len, res2.len);
+    for (before_batch[0], res2) |exp, act| {
+        try std.testing.expectEqual(exp.idx, act.idx);
+        try std.testing.expectApproxEqAbs(exp.distance, act.distance, 1e-6);
+    }
+
+    // Read-only mutation guards
+    try std.testing.expectError(error.ReadOnlyIndex, loaded.addVector(&queries[0], null));
+    try std.testing.expectError(error.ReadOnlyIndex, loaded.addBatch(q_slices[0..1]));
+    try std.testing.expectError(error.ReadOnlyIndex, loaded.rebuildTurboIndex());
+}
+
+test "mmap save/load roundtrip: unbuilt HNSW index (pre-buildIndex)" {
+    const allocator = std.testing.allocator;
+    const path = "test_mmap_unbuilt.zector";
+    defer fs.cwd().deleteFile(path) catch {};
+
+    const dim: usize = 32;
+    const n: usize = 600; // > BRUTE_FORCE_THRESHOLD (512), < ivf_min_vectors (8192)
+    var db = try VectorDB.init(allocator, dim, .{
+        .initial_capacity = n,
+        .index_m = 12,
+        .index_ef_construction = 64,
+        .enable_turbo = true,
+        .ivf_min_vectors = 8192,
+    });
+    defer db.deinit();
+
+    var rng = std.Random.DefaultPrng.init(0xBEEFCAFE);
+    const raw = try allocator.alloc([dim]f32, n);
+    defer allocator.free(raw);
+    const slices = try allocator.alloc([]const f32, n);
+    defer allocator.free(slices);
+    for (0..n) |i| {
+        for (0..dim) |d| raw[i][d] = rng.random().float(f32) * 2.0 - 1.0;
+        slices[i] = &raw[i];
+    }
+
+    try db.addBatch(slices);
+    try std.testing.expect(db.turbo_dirty);
+    try std.testing.expect(!db.fastscan_index.isReady());
+    db.setSearchEf(64);
+
+    const before = try db.search(&raw[42], 10);
+    defer allocator.free(before);
+    try std.testing.expectEqual(@as(usize, 42), before[0].idx);
+
+    try db.save(path);
+
+    var loaded = try VectorDB.load(allocator, path);
+    defer loaded.deinit();
+    try std.testing.expect(loaded.turbo_dirty);
+    try std.testing.expect(!loaded.fastscan_index.isReady());
+    try loaded.verifyChecksum();
+
+    const after = try loaded.search(&raw[42], 10);
+    defer allocator.free(after);
+    try std.testing.expectEqual(before.len, after.len);
+    for (before, after) |exp, act| {
+        try std.testing.expectEqual(exp.idx, act.idx);
+        try std.testing.expectApproxEqAbs(exp.distance, act.distance, 1e-6);
+    }
+}
+
+test "mmap load rejects corrupt, truncated, wrong-magic, wrong-version, and scalar-mismatch files" {
+    const allocator = std.testing.allocator;
+    const base_path = "test_mmap_corrupt_base.zector";
+    const bad_path = "test_mmap_corrupt_bad.zector";
+    defer fs.cwd().deleteFile(base_path) catch {};
+    defer fs.cwd().deleteFile(bad_path) catch {};
+
+    // Build a small valid file
+    {
+        var db = try VectorDB.init(allocator, 8, .{ .initial_capacity = 16 });
+        defer db.deinit();
+        var v = [_]f32{ 1, 2, 3, 4, 5, 6, 7, 8 };
+        _ = try db.addVector(&v, null);
+        v[0] = 9;
+        _ = try db.addVector(&v, null);
+        try db.save(base_path);
+    }
+
+    const orig = try fs.cwd().readFileAlloc(allocator, base_path, 16 * 1024 * 1024);
+    defer allocator.free(orig);
+
+    // 1. Empty file
+    {
+        const f = try fs.cwd().createFile(bad_path, .{ .truncate = true });
+        f.close();
+        try std.testing.expectError(error.CorruptFile, VectorDB.load(allocator, bad_path));
+    }
+
+    // 2. Truncated file (missing footer)
+    {
+        const f = try fs.cwd().createFile(bad_path, .{ .truncate = true });
+        defer f.close();
+        try f.writeAll(orig[0 .. orig.len - 16]);
+        try std.testing.expectError(error.CorruptFile, VectorDB.load(allocator, bad_path));
+    }
+
+    // 3. Wrong magic
+    {
+        const buf = try allocator.dupe(u8, orig);
+        defer allocator.free(buf);
+        buf[0] = 'X';
+        const f = try fs.cwd().createFile(bad_path, .{ .truncate = true });
+        defer f.close();
+        try f.writeAll(buf);
+        try std.testing.expectError(error.InvalidMagic, VectorDB.load(allocator, bad_path));
+    }
+
+    // 4. Unsupported version
+    {
+        const buf = try allocator.dupe(u8, orig);
+        defer allocator.free(buf);
+        mem.writeInt(u32, buf[4..8], 999, .little);
+        const f = try fs.cwd().createFile(bad_path, .{ .truncate = true });
+        defer f.close();
+        try f.writeAll(buf);
+        try std.testing.expectError(error.UnsupportedFormatVersion, VectorDB.load(allocator, bad_path));
+    }
+
+    // 5. StorageScalar mode mismatch
+    {
+        const buf = try allocator.dupe(u8, orig);
+        defer allocator.free(buf);
+        const cur = @intFromEnum(currentStorageScalarKind());
+        buf[@offsetOf(persistence.FileHeader, "storage_scalar")] = if (cur == 1) 2 else 1;
+        const f = try fs.cwd().createFile(bad_path, .{ .truncate = true });
+        defer f.close();
+        try f.writeAll(buf);
+        try std.testing.expectError(error.StorageModeMismatch, VectorDB.load(allocator, bad_path));
+    }
+
+    // 6. Corrupted header checksum
+    {
+        const buf = try allocator.dupe(u8, orig);
+        defer allocator.free(buf);
+        buf[@offsetOf(persistence.FileHeader, "header_checksum")] ^= 0xFF;
+        const f = try fs.cwd().createFile(bad_path, .{ .truncate = true });
+        defer f.close();
+        try f.writeAll(buf);
+        try std.testing.expectError(error.CorruptFile, VectorDB.load(allocator, bad_path));
+    }
+
+    // 7. Corrupted footer magic
+    {
+        const buf = try allocator.dupe(u8, orig);
+        defer allocator.free(buf);
+        buf[buf.len - @sizeOf(persistence.FileFooter)] ^= 0xFF;
+        const f = try fs.cwd().createFile(bad_path, .{ .truncate = true });
+        defer f.close();
+        try f.writeAll(buf);
+        try std.testing.expectError(error.CorruptFile, VectorDB.load(allocator, bad_path));
+    }
+
+    // 8. Corrupted payload byte caught by verifyChecksum()
+    {
+        const buf = try allocator.dupe(u8, orig);
+        defer allocator.free(buf);
+        const sec_ptr: [*]const persistence.SectionEntry = @ptrCast(@alignCast(buf.ptr + @sizeOf(persistence.FileHeader)));
+        const first_off: usize = @intCast(sec_ptr[0].offset);
+        buf[first_off] ^= 0x55;
+        const f = try fs.cwd().createFile(bad_path, .{ .truncate = true });
+        defer f.close();
+        try f.writeAll(buf);
+        var loaded = try VectorDB.load(allocator, bad_path);
+        defer loaded.deinit();
+        try std.testing.expectError(error.CorruptFile, loaded.verifyChecksum());
+    }
+}
+
 test {
     _ = fastscan;
+    _ = persistence;
 }
 
 // ── C-API for Python / FFI Wrapper ─────────────────────────────────────────
@@ -5513,4 +6530,23 @@ export fn zector_count(db: *VectorDB) u64 {
 
 export fn zector_dimension(db: *VectorDB) u32 {
     return @intCast(db.storage.dimension);
+}
+
+export fn zector_save(db: *VectorDB, path_ptr: [*]const u8, path_len: usize) i32 {
+    if (path_len == 0) return -1;
+    const path = path_ptr[0..path_len];
+    db.save(path) catch return -1;
+    return 0;
+}
+
+export fn zector_load(path_ptr: [*]const u8, path_len: usize) ?*VectorDB {
+    if (path_len == 0) return null;
+    const path = path_ptr[0..path_len];
+    const allocator = if (builtin.link_libc) std.heap.c_allocator else c_api_gpa.allocator();
+    const db = allocator.create(VectorDB) catch return null;
+    db.* = VectorDB.load(allocator, path) catch {
+        allocator.destroy(db);
+        return null;
+    };
+    return db;
 }

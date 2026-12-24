@@ -70,6 +70,12 @@ _lib.zector_count.restype = ctypes.c_uint64
 _lib.zector_dimension.argtypes = [ctypes.c_void_p]
 _lib.zector_dimension.restype = ctypes.c_uint32
 
+_lib.zector_save.argtypes = [ctypes.c_void_p, ctypes.c_char_p, ctypes.c_size_t]
+_lib.zector_save.restype = ctypes.c_int32
+
+_lib.zector_load.argtypes = [ctypes.c_char_p, ctypes.c_size_t]
+_lib.zector_load.restype = ctypes.c_void_p
+
 
 def _f32_ptr(arr):
     """Get a ctypes float pointer from a contiguous float32 numpy array."""
@@ -81,23 +87,57 @@ def _u64_ptr(arr):
 
 
 class ZectorDB:
-    """Ultra-fast vector database backed by Zig HNSW + IVF engine."""
+    """Ultra-fast vector database backed by Zig HNSW + FastScan engine."""
 
     def __init__(self, dim, max_elements=100_000, m=32, ef_construction=400):
-        self.dim = dim
-        self._ptr = _lib.zector_init(dim, max_elements, m, ef_construction)
-        if not self._ptr:
+        ptr = _lib.zector_init(dim, max_elements, m, ef_construction)
+        if not ptr:
             raise RuntimeError("Failed to initialize ZectorDB")
+        self._init_from_ptr(ptr, dim)
+
+    def _init_from_ptr(self, ptr, dim):
+        self.dim = int(dim)
+        self._ptr = ptr
         # Reusable per-instance buffers: searching is the hot path, so avoid
         # allocating numpy arrays and re-deriving ctypes pointers per query.
         self._search = _lib.zector_search
-        self._query_buf = np.empty(dim, dtype=np.float32)
+        self._query_buf = np.empty(self.dim, dtype=np.float32)
         self._query_addr = self._query_buf.ctypes.data
         self._out_k = 0
         self._out_ids = None
         self._out_dists = None
         self._out_ids_addr = 0
         self._out_dists_addr = 0
+
+    def _check_open(self):
+        if not getattr(self, "_ptr", None):
+            raise RuntimeError("ZectorDB instance has been closed")
+
+    def save(self, path):
+        """Atomically save the full index (vectors + HNSW + FastScan) to a .zector file."""
+        self._check_open()
+        path_bytes = os.fsencode(path)
+        if not path_bytes:
+            raise ValueError("path must not be empty")
+        rc = _lib.zector_save(self._ptr, path_bytes, len(path_bytes))
+        if rc < 0:
+            raise RuntimeError(f"Failed to save ZectorDB to {os.fspath(path)}")
+
+    @classmethod
+    def load(cls, path):
+        """Instantly open a saved .zector index via zero-copy read-only mmap."""
+        path_bytes = os.fsencode(path)
+        if not path_bytes:
+            raise ValueError("path must not be empty")
+        ptr = _lib.zector_load(path_bytes, len(path_bytes))
+        if not ptr:
+            if not os.path.exists(path):
+                raise FileNotFoundError(os.fspath(path))
+            raise RuntimeError(f"Failed to load ZectorDB from {os.fspath(path)}")
+        dim = int(_lib.zector_dimension(ptr))
+        obj = cls.__new__(cls)
+        obj._init_from_ptr(ptr, dim)
+        return obj
 
     def _ensure_out(self, k):
         if k != self._out_k:
@@ -109,6 +149,7 @@ class ZectorDB:
 
     def add(self, vector):
         """Add a single vector. Returns its index."""
+        self._check_open()
         vec = np.ascontiguousarray(vector, dtype=np.float32).ravel()
         if vec.shape[0] != self.dim:
             raise ValueError(f"Expected dimension {self.dim}, got {vec.shape[0]}")
@@ -123,6 +164,7 @@ class ZectorDB:
         Args:
             vectors: numpy array of shape (n, dim), dtype float32
         """
+        self._check_open()
         vecs = np.ascontiguousarray(vectors, dtype=np.float32)
         if vecs.ndim == 1:
             vecs = vecs.reshape(1, -1)
@@ -135,15 +177,18 @@ class ZectorDB:
 
     def build_index(self):
         """Rebuild the turbo IVF/PQ index. Call after bulk insertion."""
+        self._check_open()
         if _lib.zector_build_index(self._ptr) < 0:
             raise RuntimeError("Failed to build index")
 
     def set_search_ef(self, ef):
         """Set search ef parameter. Higher = better recall, slower."""
+        self._check_open()
         _lib.zector_set_search_ef(self._ptr, ef)
 
     def set_turbo_enabled(self, enabled):
         """Enable or disable the IVF turbo path."""
+        self._check_open()
         _lib.zector_set_turbo_enabled(self._ptr, bool(enabled))
 
     def search(self, query, k=10):
@@ -152,6 +197,7 @@ class ZectorDB:
         Returns:
             (ids, distances) - numpy arrays of shape (found,)
         """
+        self._check_open()
         if isinstance(query, np.ndarray) and query.dtype == np.float32 and query.ndim == 1 and query.flags.c_contiguous:
             if query.shape[0] != self.dim:
                 raise ValueError(f"Expected dimension {self.dim}, got {query.shape[0]}")
@@ -175,6 +221,7 @@ class ZectorDB:
             (ids, dists) numpy arrays of shape (n, k). Missing slots are
             filled with id=2**64-1 / dist=inf.
         """
+        self._check_open()
         qs = np.ascontiguousarray(queries, dtype=np.float32)
         if qs.ndim == 1:
             qs = qs.reshape(1, -1)
@@ -190,19 +237,40 @@ class ZectorDB:
             raise RuntimeError("Batch search failed")
         return out_ids, out_dists
 
+    search_batch = batch_search
+
     @property
     def count(self):
+        self._check_open()
         return _lib.zector_count(self._ptr)
+
+    @property
+    def dimension(self):
+        self._check_open()
+        return int(_lib.zector_dimension(self._ptr))
 
     def __len__(self):
         return self.count
 
-    def __del__(self):
-        if hasattr(self, "_ptr") and self._ptr:
+    def close(self):
+        if getattr(self, "_ptr", None):
             _lib.zector_free(self._ptr)
             self._ptr = None
 
+    def __enter__(self):
+        self._check_open()
+        return self
+
+    def __exit__(self, exc_type, exc, tb):
+        self.close()
+        return False
+
+    def __del__(self):
+        self.close()
+
     def __repr__(self):
+        if not getattr(self, "_ptr", None):
+            return f"ZectorDB(dim={getattr(self, 'dim', 0)}, closed=True)"
         return f"ZectorDB(dim={self.dim}, count={self.count})"
 
 

@@ -114,6 +114,9 @@ db.add_batch(vectors)          # numpy (n, dim) float32
 db.build_index()               # quantized codes + graph layout optimization
 db.set_search_ef(128)          # recall/speed knob
 ids, dists = db.search(query, k=10)
+
+db.save("index.zector")        # atomic single-file snapshot
+db = ZectorDB.load("index.zector")  # instant zero-copy mmap open
 ```
 
 Storage modes: `-Dstorage=f32` (default), `-Dstorage=f16`, `-Dstorage=sq8` (int8, lowest memory).
@@ -130,8 +133,9 @@ Environment: `ZECTOR_MAX_THREADS=N` caps build threads.
 
 - [x] Compare single-thread search throughput at 90% and 95% recall@10 on nytimes-256 and glove-100
 - [x] Reduce Zector’s nytimes-256 build time from 99.4 s to 50.4 s
+- [x] Instant zero-copy `mmap` `save()` / `load()` (single-file `.zector` format)
 - [ ] SIFT-128 (euclidean) support and benchmark
-- [ ] Filtered search, persistence polish, incremental updates
+- [ ] Filtered search, incremental updates
 
 Contributions welcome — especially benchmark results from other machines.
 

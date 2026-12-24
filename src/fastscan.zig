@@ -36,6 +36,9 @@ pub const FastScanIndex = struct {
     node_block_offsets: []u32, // offset in blocks (multiply by bytes_per_block for byte offset)
     node_block_counts: []u8, // number of 16-neighbor blocks for this node
     arena: []align(64) u8,
+    /// When true, all slice fields point into an external read-only mmap buffer
+    /// owned by VectorDB; deinit() must not free them.
+    borrowed: bool = false,
 
     pub fn initEmpty(allocator: mem.Allocator) FastScanIndex {
         return .{
@@ -53,17 +56,20 @@ pub const FastScanIndex = struct {
             .node_block_offsets = &[_]u32{},
             .node_block_counts = &[_]u8{},
             .arena = &[_]u8{},
+            .borrowed = false,
         };
     }
 
     pub fn deinit(self: *FastScanIndex) void {
-        if (self.signs1.len > 0) self.allocator.free(self.signs1);
-        if (self.signs2.len > 0) self.allocator.free(self.signs2);
-        if (self.codebook.len > 0) self.allocator.free(self.codebook);
-        if (self.node_codes.len > 0) self.allocator.free(self.node_codes);
-        if (self.node_block_offsets.len > 0) self.allocator.free(self.node_block_offsets);
-        if (self.node_block_counts.len > 0) self.allocator.free(self.node_block_counts);
-        if (self.arena.len > 0) self.allocator.free(self.arena);
+        if (!self.borrowed) {
+            if (self.signs1.len > 0) self.allocator.free(self.signs1);
+            if (self.signs2.len > 0) self.allocator.free(self.signs2);
+            if (self.codebook.len > 0) self.allocator.free(self.codebook);
+            if (self.node_codes.len > 0) self.allocator.free(self.node_codes);
+            if (self.node_block_offsets.len > 0) self.allocator.free(self.node_block_offsets);
+            if (self.node_block_counts.len > 0) self.allocator.free(self.node_block_counts);
+            if (self.arena.len > 0) self.allocator.free(self.arena);
+        }
         self.* = initEmpty(self.allocator);
     }
 
@@ -443,6 +449,7 @@ pub const FastScanIndex = struct {
         get_vec_ctx: anytype,
         num_threads: usize,
     ) !void {
+        if (self.borrowed) return error.ReadOnlyIndex;
         self.deinit();
         if (node_count == 0 or dim == 0) return;
 
@@ -729,6 +736,7 @@ pub const FastScanIndex = struct {
         zero_mask: ?[]const u8,
         num_threads: usize,
     ) !void {
+        if (self.borrowed) return error.ReadOnlyIndex;
         if (self.node_block_offsets.len > 0) self.allocator.free(self.node_block_offsets);
         if (self.node_block_counts.len > 0) self.allocator.free(self.node_block_counts);
         if (self.arena.len > 0) self.allocator.free(self.arena);
