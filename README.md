@@ -15,6 +15,7 @@
   <a href="build.zig.zon"><img alt="Minimum Zig version 0.14.0" src="https://img.shields.io/badge/Zig-0.14.0%2B-13703a?style=flat-square&amp;labelColor=1d1b16"></a>
   <a href="src/fastscan.zig"><img alt="FastScan search" src="https://img.shields.io/badge/search-FastScan-13703a?style=flat-square&amp;labelColor=1d1b16"></a>
   <a href="zector.py"><img alt="Python bindings" src="https://img.shields.io/badge/bindings-Python-13703a?style=flat-square&amp;labelColor=1d1b16"></a>
+  <a href="LICENSE"><img alt="Apache 2.0 License" src="https://img.shields.io/badge/license-Apache%202.0-13703a?style=flat-square&amp;labelColor=1d1b16"></a>
 </p>
 
 ## Benchmarks
@@ -133,3 +134,7 @@ Environment: `ZECTOR_MAX_THREADS=N` caps build threads.
 - [ ] Filtered search, persistence polish, incremental updates
 
 Contributions welcome — especially benchmark results from other machines.
+
+## License
+
+Licensed under the [Apache 2.0 License](LICENSE).
