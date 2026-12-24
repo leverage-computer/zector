@@ -8,12 +8,14 @@
 <p align="center">Embedded vector search in Zig with zero third-party dependencies.</p>
 
 <p align="center">
+  <a href="https://leverage.computer/"><img src="https://leverage.computer/icon.svg" alt="" height="20" align="texttop"></a>&nbsp; Made by the team at <strong><a href="https://leverage.computer/">Leverage</a></strong>, the AI-native operating system for startups
+</p>
+
+<p align="center">
   <a href="build.zig.zon"><img alt="Minimum Zig version 0.14.0" src="https://img.shields.io/badge/Zig-0.14.0%2B-13703a?style=flat-square&amp;labelColor=1d1b16"></a>
   <a href="src/fastscan.zig"><img alt="FastScan search" src="https://img.shields.io/badge/search-FastScan-13703a?style=flat-square&amp;labelColor=1d1b16"></a>
   <a href="zector.py"><img alt="Python bindings" src="https://img.shields.io/badge/bindings-Python-13703a?style=flat-square&amp;labelColor=1d1b16"></a>
 </p>
-
-<p align="center">Built by <a href="https://leverage.computer/">Leverage Computer</a></p>
 
 ## Benchmarks
 
