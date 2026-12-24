@@ -1,0 +1,27 @@
+# Zig build artifacts
+zig-cache/
+zig-out/
+.zig-cache/
+
+# Python/local benchmark artifacts
+.venv/
+__pycache__/
+*.pyc
+*.hdf5
+
+# Editor/IDE files
+.vscode/
+.idea/
+*.swp
+*.swo
+
+# OS-specific files
+.DS_Store
+Thumbs.db
+
+# Logs and temp files
+*.log
+*.tmp
+
+# Database files
+*.db
