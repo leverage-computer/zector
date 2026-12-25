@@ -14,7 +14,7 @@ import numpy as np
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
-from common import add_common_args, parse_efs, prepare, run_sweep, save_results
+from common import add_common_args, dataset_metric, parse_efs, prepare, run_sweep, save_results
 
 
 def normalize(x: np.ndarray) -> np.ndarray:
@@ -30,13 +30,15 @@ def main() -> None:
 
     train, test, truth = prepare(args)
     n, dim = train.shape
-    train_n = normalize(train)
-    test_n = normalize(test)
+    ds_metric = dataset_metric(args.dataset)
+    is_l2 = ds_metric == "euclidean"
+    train_n = np.ascontiguousarray(train, dtype=np.float32) if is_l2 else normalize(train)
+    test_n = np.ascontiguousarray(test, dtype=np.float32) if is_l2 else normalize(test)
 
-    index = faiss.IndexHNSWFlat(dim, args.m, faiss.METRIC_INNER_PRODUCT)
+    index = faiss.IndexHNSWFlat(dim, args.m, faiss.METRIC_L2 if is_l2 else faiss.METRIC_INNER_PRODUCT)
     index.hnsw.efConstruction = args.ef_construction
 
-    print(f"Building (threads={args.build_threads})...")
+    print(f"Building (metric={ds_metric}, threads={args.build_threads})...")
     faiss.omp_set_num_threads(args.build_threads)
     t0 = time.perf_counter()
     index.add(train_n)

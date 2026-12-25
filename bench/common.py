@@ -25,6 +25,18 @@ def guard_machine() -> None:
         raise SystemExit(f"Machine busy (load avg {load1:.1f} > {MAX_LOAD_AVG}); refusing to benchmark.")
 
 
+def dataset_metric(path: str) -> str:
+    """Return canonical dataset metric ('angular' or 'euclidean') from HDF5 attrs."""
+    with h5py.File(path, "r") as f:
+        raw = f.attrs.get("distance", "angular")
+    if isinstance(raw, (bytes, np.bytes_)):
+        raw = raw.decode("utf-8", errors="ignore")
+    s = str(raw).strip().lower()
+    if s in ("euclidean", "l2", "l2sq", "squared_l2"):
+        return "euclidean"
+    return "angular"
+
+
 def load_dataset(path: str, limit: int = 0, queries: int = 0):
     """Load an ann-benchmarks HDF5 file. Returns (train, test, neighbors)."""
     with h5py.File(path, "r") as f:
@@ -129,7 +141,8 @@ def add_common_args(parser):
 def prepare(args):
     """Common preamble: guard machine, load dataset, build ground truth."""
     guard_machine()
-    print(f"Loading {args.dataset} (limit={args.limit}, queries={args.queries})")
+    metric = dataset_metric(args.dataset)
+    print(f"Loading {args.dataset} (distance={metric}, limit={args.limit}, queries={args.queries})")
     train, test, neighbors = load_dataset(args.dataset, args.limit, args.queries)
     print(f"Loaded {train.shape[0]:,} train vectors, {test.shape[0]:,} queries, dim={train.shape[1]}")
     if args.limit == 0:

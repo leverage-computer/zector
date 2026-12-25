@@ -5,7 +5,12 @@ set -euo pipefail
 cd "$(dirname "$0")/.."
 
 PY=bench/.venv/bin/python
-DATASETS=(bench/datasets/nytimes-256-angular.hdf5 bench/datasets/glove-100-angular.hdf5)
+DATASETS=(
+  bench/datasets/nytimes-256-angular.hdf5
+  bench/datasets/glove-100-angular.hdf5
+  bench/datasets/sift-128-euclidean.hdf5
+  bench/datasets/dbpedia-openai-1536-angular.hdf5
+)
 ENGINES=(zector hnswlib usearch faiss scann qsgngt)
 EFS="${EFS:-32,64,96,128,192,256,384,512}"
 BUILD_THREADS="${BUILD_THREADS:-8}"

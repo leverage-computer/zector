@@ -83,14 +83,62 @@ pub const FastScanIndex = struct {
         return p;
     }
 
+    /// Compute rotated dimension for FastScan.
+    /// For dim <= 512 or powers of 2, uses exact single-block FWHT (`nextPow2Min16`).
+    /// For non-power-of-2 high dims (> 512, e.g. 768 = 3*256, 1536 = 3*512, 3072 = 3*1024),
+    /// rounds up to a multiple of 256/512 to eliminate 25% zero-padding waste while keeping
+    /// exact orthogonality via block-diagonal FWHT with cross-block mixing.
+    pub fn computeRotDim(dim: usize) usize {
+        if (dim <= 512) return nextPow2Min16(dim);
+        if ((dim & (dim - 1)) == 0) return dim;
+        if (dim % 512 == 0) return dim;
+        if (dim % 256 == 0) return dim;
+        return ((dim + 255) / 256) * 256;
+    }
+
+    /// Largest power-of-2 block size dividing `rot_dim` (equals `rot_dim` when power of 2).
+    pub inline fn fwhtBlockSize(rot_dim: usize) usize {
+        std.debug.assert(rot_dim >= 16);
+        return @as(usize, 1) << @as(u6, @intCast(@ctz(rot_dim)));
+    }
+
     /// Two-round orthogonal Fast Walsh-Hadamard Transform.
+    /// When `rot_dim` is a multiple of a power-of-2 block (e.g. 768=3x256, 1536=3x512),
+    /// applies an exact orthogonal cross-block cyclic permutation between rounds so all
+    /// blocks mix globally while eliminating zero-padding overhead.
     pub fn rotateVector(self: *const FastScanIndex, src: []const f32, dst: []f32) void {
         const rd = self.rot_dim;
         @memcpy(dst[0..self.dim], src[0..self.dim]);
         if (rd > self.dim) @memset(dst[self.dim..rd], 0.0);
 
-        fwhtRound(dst[0..rd], self.signs1, self.inv_sqrt_rot);
-        fwhtRound(dst[0..rd], self.signs2, self.inv_sqrt_rot);
+        const bs = fwhtBlockSize(rd);
+        if (bs == rd) {
+            fwhtRound(dst[0..rd], self.signs1, self.inv_sqrt_rot);
+            fwhtRound(dst[0..rd], self.signs2, self.inv_sqrt_rot);
+            return;
+        }
+
+        const num_blocks = rd / bs;
+        for (0..num_blocks) |b| {
+            fwhtRound(dst[b * bs ..][0..bs], self.signs1[b * bs ..][0..bs], self.inv_sqrt_rot);
+        }
+
+        // Exact orthogonal cross-block cyclic permutation mixing every block into every block.
+        var col: [16]f32 = undefined;
+        std.debug.assert(num_blocks <= col.len);
+        for (0..bs) |off| {
+            const shift = off % num_blocks;
+            if (shift == 0) continue;
+            for (0..num_blocks) |b| col[b] = dst[b * bs + off];
+            for (0..num_blocks) |b| {
+                const dst_b = (b + shift) % num_blocks;
+                dst[dst_b * bs + off] = col[b];
+            }
+        }
+
+        for (0..num_blocks) |b| {
+            fwhtRound(dst[b * bs ..][0..bs], self.signs2[b * bs ..][0..bs], self.inv_sqrt_rot);
+        }
     }
 
     fn fwhtRound(buf: []f32, signs: []const f32, norm_scale: f32) void {
@@ -166,23 +214,80 @@ pub const FastScanIndex = struct {
     /// scaling into full 8-bit [0..255] LUT entries.
     pub fn buildQueryLUT(
         self: *const FastScanIndex,
-        normalized_query: []const f32,
+        query: []const f32,
         lut_lo_buf: []align(64) u8,
         lut_hi_buf: []align(64) u8,
     ) QueryLUT {
         const rd = self.rot_dim;
         const m = self.m;
 
-        var q_rot_stack: [2048]f32 = undefined;
+        var q_rot_stack: [4096]f32 = undefined;
         const q_rot = q_rot_stack[0..rd];
-        self.rotateVector(normalized_query, q_rot);
-
-        var raw_dists_stack: [1024]@Vector(16, f32) = undefined;
+        self.rotateVector(query, q_rot);
 
         var max_span: f32 = 1e-9;
         var sum_spans: f32 = 0.0;
         var sum_mins: f32 = 0.0;
 
+        const half_m = m / 2;
+
+        if (m <= 1024) {
+            var raw_dists_stack: [1024]@Vector(16, f32) = undefined;
+
+            for (0..m) |sub| {
+                const q0: @Vector(16, f32) = @splat(q_rot[sub * 2]);
+                const q1: @Vector(16, f32) = @splat(q_rot[sub * 2 + 1]);
+                const cb_base = sub * 32;
+                const cbx: @Vector(16, f32) = self.codebook[cb_base..][0..16].*;
+                const cby: @Vector(16, f32) = self.codebook[cb_base + 16 ..][0..16].*;
+                const dx = q0 - cbx;
+                const dy = q1 - cby;
+                const d = @mulAdd(@Vector(16, f32), dx, dx, dy * dy);
+                const lo_val = @reduce(.Min, d);
+                const hi_val = @reduce(.Max, d);
+                raw_dists_stack[sub] = d - @as(@Vector(16, f32), @splat(lo_val));
+                sum_mins += lo_val;
+                const span = hi_val - lo_val;
+                sum_spans += span;
+                if (span > max_span) max_span = span;
+            }
+
+            // Clamp global scale to 2.2 * mean_span so 1-2 outlier subvectors don't crush
+            // quantization resolution for the other m-2 subvectors. Only far-away centroids
+            // in outlier subvectors saturate at lut_max.
+            const mean_span = sum_spans / @as(f32, @floatFromInt(m));
+            const quant_span = @max(@min(max_span, mean_span * 2.2), 1e-9);
+            const lut_max: f32 = @min(255.0, @floor(65000.0 / @as(f32, @floatFromInt(m))));
+            const scale_vec: @Vector(16, f32) = @splat(lut_max / quant_span);
+            const zero_vec: @Vector(16, f32) = @splat(0.0);
+            const max_vec: @Vector(16, f32) = @splat(lut_max);
+            const inv_scale = quant_span / lut_max;
+
+            for (0..half_m) |p| {
+                const s_lo = p * 2;
+                const s_hi = p * 2 + 1;
+
+                const q_lo_f = @round(@min(@max(raw_dists_stack[s_lo] * scale_vec, zero_vec), max_vec));
+                const q_lo_i: @Vector(16, u32) = @intFromFloat(q_lo_f);
+                const q_lo_u8: @Vector(16, u8) = @truncate(q_lo_i);
+                lut_lo_buf[p * 16 ..][0..16].* = q_lo_u8;
+
+                const q_hi_f = @round(@min(@max(raw_dists_stack[s_hi] * scale_vec, zero_vec), max_vec));
+                const q_hi_i: @Vector(16, u32) = @intFromFloat(q_hi_f);
+                const q_hi_u8: @Vector(16, u8) = @truncate(q_hi_i);
+                lut_hi_buf[p * 16 ..][0..16].* = q_hi_u8;
+            }
+
+            return .{
+                .lut_lo = lut_lo_buf[0 .. half_m * 16],
+                .lut_hi = lut_hi_buf[0 .. half_m * 16],
+                .m = m,
+                .offset = sum_mins,
+                .inv_scale = inv_scale,
+            };
+        }
+
+        // High-dim 2-pass path (m > 1024, i.e. dim > 2048 up to 4096): avoids large stack arrays.
         for (0..m) |sub| {
             const q0: @Vector(16, f32) = @splat(q_rot[sub * 2]);
             const q1: @Vector(16, f32) = @splat(q_rot[sub * 2 + 1]);
@@ -194,16 +299,12 @@ pub const FastScanIndex = struct {
             const d = @mulAdd(@Vector(16, f32), dx, dx, dy * dy);
             const lo_val = @reduce(.Min, d);
             const hi_val = @reduce(.Max, d);
-            raw_dists_stack[sub] = d - @as(@Vector(16, f32), @splat(lo_val));
             sum_mins += lo_val;
             const span = hi_val - lo_val;
             sum_spans += span;
             if (span > max_span) max_span = span;
         }
 
-        // Clamp global scale to 2.2 * mean_span so 1-2 outlier subvectors don't crush
-        // quantization resolution for the other m-2 subvectors. Only far-away centroids
-        // in outlier subvectors saturate at lut_max.
         const mean_span = sum_spans / @as(f32, @floatFromInt(m));
         const quant_span = @max(@min(max_span, mean_span * 2.2), 1e-9);
         const lut_max: f32 = @min(255.0, @floor(65000.0 / @as(f32, @floatFromInt(m))));
@@ -212,20 +313,28 @@ pub const FastScanIndex = struct {
         const max_vec: @Vector(16, f32) = @splat(lut_max);
         const inv_scale = quant_span / lut_max;
 
-        const half_m = m / 2;
         for (0..half_m) |p| {
             const s_lo = p * 2;
+            const q0_lo: @Vector(16, f32) = @splat(q_rot[s_lo * 2]);
+            const q1_lo: @Vector(16, f32) = @splat(q_rot[s_lo * 2 + 1]);
+            const cb_lo = s_lo * 32;
+            const dx_lo = q0_lo - @as(@Vector(16, f32), self.codebook[cb_lo..][0..16].*);
+            const dy_lo = q1_lo - @as(@Vector(16, f32), self.codebook[cb_lo + 16 ..][0..16].*);
+            const d_lo = @mulAdd(@Vector(16, f32), dx_lo, dx_lo, dy_lo * dy_lo);
+            const raw_lo = d_lo - @as(@Vector(16, f32), @splat(@reduce(.Min, d_lo)));
+            const q_lo_f = @round(@min(@max(raw_lo * scale_vec, zero_vec), max_vec));
+            lut_lo_buf[p * 16 ..][0..16].* = @as(@Vector(16, u8), @truncate(@as(@Vector(16, u32), @intFromFloat(q_lo_f))));
+
             const s_hi = p * 2 + 1;
-
-            const q_lo_f = @round(@min(@max(raw_dists_stack[s_lo] * scale_vec, zero_vec), max_vec));
-            const q_lo_i: @Vector(16, u32) = @intFromFloat(q_lo_f);
-            const q_lo_u8: @Vector(16, u8) = @truncate(q_lo_i);
-            lut_lo_buf[p * 16 ..][0..16].* = q_lo_u8;
-
-            const q_hi_f = @round(@min(@max(raw_dists_stack[s_hi] * scale_vec, zero_vec), max_vec));
-            const q_hi_i: @Vector(16, u32) = @intFromFloat(q_hi_f);
-            const q_hi_u8: @Vector(16, u8) = @truncate(q_hi_i);
-            lut_hi_buf[p * 16 ..][0..16].* = q_hi_u8;
+            const q0_hi: @Vector(16, f32) = @splat(q_rot[s_hi * 2]);
+            const q1_hi: @Vector(16, f32) = @splat(q_rot[s_hi * 2 + 1]);
+            const cb_hi = s_hi * 32;
+            const dx_hi = q0_hi - @as(@Vector(16, f32), self.codebook[cb_hi..][0..16].*);
+            const dy_hi = q1_hi - @as(@Vector(16, f32), self.codebook[cb_hi + 16 ..][0..16].*);
+            const d_hi = @mulAdd(@Vector(16, f32), dx_hi, dx_hi, dy_hi * dy_hi);
+            const raw_hi = d_hi - @as(@Vector(16, f32), @splat(@reduce(.Min, d_hi)));
+            const q_hi_f = @round(@min(@max(raw_hi * scale_vec, zero_vec), max_vec));
+            lut_hi_buf[p * 16 ..][0..16].* = @as(@Vector(16, u8), @truncate(@as(@Vector(16, u32), @intFromFloat(q_hi_f))));
         }
 
         return .{
@@ -448,12 +557,15 @@ pub const FastScanIndex = struct {
         flat0_stride: usize,
         get_vec_ctx: anytype,
         num_threads: usize,
+        filter_zero_norms: bool,
     ) !void {
         if (self.borrowed) return error.ReadOnlyIndex;
         self.deinit();
         if (node_count == 0 or dim == 0) return;
 
-        const rot_dim = nextPow2Min16(dim);
+        const rot_dim = computeRotDim(dim);
+        if (rot_dim > 4096) return error.DimensionTooLarge;
+        const block_size = fwhtBlockSize(rot_dim);
         const m = rot_dim / 2;
         const half_m = m / 2;
         const bytes_per_block = 64 + half_m * 16;
@@ -464,7 +576,7 @@ pub const FastScanIndex = struct {
         self.m = m;
         self.bytes_per_block = bytes_per_block;
         self.node_count = node_count;
-        self.inv_sqrt_rot = 1.0 / @sqrt(@as(f32, @floatFromInt(rot_dim)));
+        self.inv_sqrt_rot = 1.0 / @sqrt(@as(f32, @floatFromInt(block_size)));
 
         self.signs1 = try self.allocator.alloc(f32, rot_dim);
         self.signs2 = try self.allocator.alloc(f32, rot_dim);
@@ -477,8 +589,9 @@ pub const FastScanIndex = struct {
         self.codebook = try self.allocator.alignedAlloc(f32, 64, m * KSUB * 2);
         self.node_codes = try self.allocator.alloc(u8, node_count * half_m);
 
-        // Step 1: Sample & rotate training vectors (skip zero-norm rows so they
-        // never pollute 2D PQ4 centroids or create fake d2=1.0 attractors)
+        // Step 1: Sample & rotate training vectors (for cosine/unit vectors, skip
+        // zero-norm rows so they never pollute 2D PQ4 centroids or create fake d2=1.0 attractors;
+        // for L2, zero vectors are valid points in Euclidean space).
         const max_samples = @min(node_count, 32_768);
         const samples = try self.allocator.alloc(f32, max_samples * rot_dim);
         defer self.allocator.free(samples);
@@ -492,9 +605,11 @@ pub const FastScanIndex = struct {
             for (0..max_samples) |si| {
                 const vid = @min(si * stride_step, node_count - 1);
                 get_vec_ctx.readF32(vid, tmp_f32);
-                var nsq: f32 = 0.0;
-                for (tmp_f32) |v| nsq += v * v;
-                if (nsq < 1e-12) continue;
+                if (filter_zero_norms) {
+                    var nsq: f32 = 0.0;
+                    for (tmp_f32) |v| nsq += v * v;
+                    if (nsq < 1e-12) continue;
+                }
                 self.rotateVector(tmp_f32, samples[sample_count * rot_dim ..][0..rot_dim]);
                 sample_count += 1;
             }
@@ -636,6 +751,7 @@ pub const FastScanIndex = struct {
                 fs: *FastScanIndex,
                 vec_ctx: VecCtxT,
                 zero_mask: []u8,
+                filter_zero_norms: bool,
                 start: usize,
                 end: usize,
 
@@ -644,16 +760,18 @@ pub const FastScanIndex = struct {
                     const rd = fs.rot_dim;
                     const lm = fs.m;
                     const lhalf_m = lm / 2;
-                    var f32_buf: [2048]f32 = undefined;
-                    var rot_buf: [2048]f32 = undefined;
+                    var f32_buf: [4096]f32 = undefined;
+                    var rot_buf: [4096]f32 = undefined;
                     const tmp_f32 = f32_buf[0..fs.dim];
                     const rot = rot_buf[0..rd];
 
                     for (ctx.start..ctx.end) |vid| {
                         ctx.vec_ctx.readF32(vid, tmp_f32);
-                        var nsq: f32 = 0.0;
-                        for (tmp_f32) |v| nsq += v * v;
-                        if (nsq < 1e-12) ctx.zero_mask[vid] = 1;
+                        if (ctx.filter_zero_norms) {
+                            var nsq: f32 = 0.0;
+                            for (tmp_f32) |v| nsq += v * v;
+                            if (nsq < 1e-12) ctx.zero_mask[vid] = 1;
+                        }
                         fs.rotateVector(tmp_f32, rot);
                         const dst = fs.node_codes[vid * lhalf_m ..][0..lhalf_m];
 
@@ -680,6 +798,7 @@ pub const FastScanIndex = struct {
                         .fs = self,
                         .vec_ctx = get_vec_ctx,
                         .zero_mask = zero_mask,
+                        .filter_zero_norms = filter_zero_norms,
                         .start = s,
                         .end = e,
                     }});
@@ -690,19 +809,23 @@ pub const FastScanIndex = struct {
                     .fs = self,
                     .vec_ctx = get_vec_ctx,
                     .zero_mask = zero_mask,
+                    .filter_zero_norms = filter_zero_norms,
                     .start = 0,
                     .end = node_count,
                 });
             }
         }
 
-        var has_zero = false;
-        var has_nonzero = false;
-        for (zero_mask) |z| {
-            if (z != 0) has_zero = true else has_nonzero = true;
-            if (has_zero and has_nonzero) break;
+        var filter_mask: ?[]const u8 = null;
+        if (filter_zero_norms) {
+            var has_zero = false;
+            var has_nonzero = false;
+            for (zero_mask) |z| {
+                if (z != 0) has_zero = true else has_nonzero = true;
+                if (has_zero and has_nonzero) break;
+            }
+            if (has_zero and has_nonzero) filter_mask = zero_mask;
         }
-        const filter_mask: ?[]const u8 = if (has_zero and has_nonzero) zero_mask else null;
 
         // Step 4: Pack inline 16-neighbor transposed blocks into 64-byte-aligned arena
         try self.packGraph(node_count, flat0_edges, flat0_lens, flat0_stride, filter_mask, threads_eff);
@@ -930,4 +1053,63 @@ test "FWHT rotation preserves inner product exactly" {
     for (0..rd) |i| dot_rot += ra[i] * rb[i];
 
     try std.testing.expectApproxEqAbs(dot_orig, dot_rot, 1e-4);
+}
+
+test "Block-diagonal FWHT rotation preserves inner product and L2^2 for 768d, 1536d, 3072d with zero padding" {
+    const allocator = std.testing.allocator;
+    const dims = [_]usize{ 768, 1536, 3072 };
+
+    for (dims) |dim| {
+        const rd = FastScanIndex.computeRotDim(dim);
+        try std.testing.expectEqual(dim, rd); // zero padding!
+        const bs = FastScanIndex.fwhtBlockSize(rd);
+
+        var fs = FastScanIndex.initEmpty(allocator);
+        defer fs.deinit();
+        fs.dim = dim;
+        fs.rot_dim = rd;
+        fs.inv_sqrt_rot = 1.0 / @sqrt(@as(f32, @floatFromInt(bs)));
+        fs.signs1 = try allocator.alloc(f32, rd);
+        fs.signs2 = try allocator.alloc(f32, rd);
+
+        var rng = std.Random.DefaultPrng.init(0xBEEF_0000 ^ @as(u64, dim));
+        for (0..rd) |i| {
+            fs.signs1[i] = if (rng.random().boolean()) 1.0 else -1.0;
+            fs.signs2[i] = if (rng.random().boolean()) 1.0 else -1.0;
+        }
+
+        const a = try allocator.alloc(f32, dim);
+        defer allocator.free(a);
+        const b = try allocator.alloc(f32, dim);
+        defer allocator.free(b);
+        const ra = try allocator.alloc(f32, rd);
+        defer allocator.free(ra);
+        const rb = try allocator.alloc(f32, rd);
+        defer allocator.free(rb);
+
+        for (0..dim) |i| {
+            a[i] = rng.random().float(f32) * 10.0 - 5.0;
+            b[i] = rng.random().float(f32) * 10.0 - 5.0;
+        }
+        fs.rotateVector(a, ra);
+        fs.rotateVector(b, rb);
+
+        var dot_orig: f32 = 0.0;
+        var l2_orig: f32 = 0.0;
+        for (0..dim) |i| {
+            dot_orig += a[i] * b[i];
+            const d = a[i] - b[i];
+            l2_orig += d * d;
+        }
+        var dot_rot: f32 = 0.0;
+        var l2_rot: f32 = 0.0;
+        for (0..rd) |i| {
+            dot_rot += ra[i] * rb[i];
+            const d = ra[i] - rb[i];
+            l2_rot += d * d;
+        }
+
+        try std.testing.expectApproxEqRel(dot_orig, dot_rot, 1e-4);
+        try std.testing.expectApproxEqRel(l2_orig, l2_rot, 1e-4);
+    }
 }

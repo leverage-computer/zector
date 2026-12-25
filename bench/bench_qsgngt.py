@@ -18,7 +18,7 @@ import numpy as np
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
-from common import add_common_args, prepare, save_results
+from common import add_common_args, dataset_metric, prepare, save_results
 
 
 def normalize(x: np.ndarray) -> np.ndarray:
@@ -51,8 +51,10 @@ def main() -> None:
 
     train, test, truth = prepare(args)
     n, dim = train.shape
-    train_n = normalize(train)
-    test_n = normalize(test)
+    ds_metric = dataset_metric(args.dataset)
+    is_l2 = ds_metric == "euclidean"
+    train_n = np.ascontiguousarray(train, dtype=np.float32) if is_l2 else normalize(train)
+    test_n = np.ascontiguousarray(test, dtype=np.float32) if is_l2 else normalize(test)
 
     bin_dir = os.path.dirname(sys.executable)
     ngt_bin = os.path.join(bin_dir, "ngt")
@@ -159,6 +161,9 @@ def main() -> None:
             (0.04, 3.0),
             (0.04, 5.0),
             (0.06, 5.0),
+            (0.08, 6.0),
+            (0.10, 8.0),
+            (0.12, 10.0),
         ]
         results = []
         nq = test_n.shape[0]

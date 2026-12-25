@@ -14,7 +14,7 @@ import scann
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
-from common import add_common_args, prepare, save_results
+from common import add_common_args, dataset_metric, prepare, save_results
 
 
 def normalize(x: np.ndarray) -> np.ndarray:
@@ -32,28 +32,31 @@ def main() -> None:
 
     train, test, truth = prepare(args)
     n, dim = train.shape
-    train_n = normalize(train)
-    test_n = normalize(test)
+    ds_metric = dataset_metric(args.dataset)
+    is_l2 = ds_metric == "euclidean"
+    train_n = np.ascontiguousarray(train, dtype=np.float32) if is_l2 else normalize(train)
+    test_n = np.ascontiguousarray(test, dtype=np.float32) if is_l2 else normalize(test)
+    scann_metric = "squared_l2" if is_l2 else "dot_product"
 
     num_leaves = min(args.num_leaves, max(100, int(np.sqrt(n) * 3)))
-    print(f"Building ScaNN (leaves={num_leaves}, aq={args.aq_threshold}, threads={args.build_threads})...")
+    print(f"Building ScaNN (metric={scann_metric}, leaves={num_leaves}, aq={args.aq_threshold}, threads={args.build_threads})...")
     t0 = time.perf_counter()
-    searcher = (
-        scann.scann_ops_pybind.builder(train_n, args.k, "dot_product")
-        .tree(
-            num_leaves=num_leaves,
-            num_leaves_to_search=100,
-            training_sample_size=min(n, 250_000),
-        )
-        .score_ah(2, anisotropic_quantization_threshold=args.aq_threshold)
-        .reorder(100)
-        .build()
+    builder = scann.scann_ops_pybind.builder(train_n, args.k, scann_metric).tree(
+        num_leaves=num_leaves,
+        num_leaves_to_search=100,
+        training_sample_size=min(n, 250_000),
     )
+    if is_l2:
+        builder = builder.score_ah(2)
+    else:
+        builder = builder.score_ah(2, anisotropic_quantization_threshold=args.aq_threshold)
+    searcher = builder.reorder(100).build()
     build_s = time.perf_counter() - t0
     print(f"Built in {build_s:.2f}s ({n / build_s:,.0f} vec/s)")
 
     # Sweep (leaves_to_search, pre_reorder_num_neighbors) along Pareto frontier
     configs = [
+        (10, 40),
         (20, 60),
         (35, 100),
         (50, 150),
@@ -63,6 +66,7 @@ def main() -> None:
         (260, 500),
         (400, 700),
         (600, 1000),
+        (900, 1500),
     ]
     results = []
     nq = test_n.shape[0]

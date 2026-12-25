@@ -5,3 +5,4 @@ usearch
 faiss-cpu
 scann
 ngt
+pyarrow

@@ -8,6 +8,7 @@ const config = @import("config");
 const fastscan = @import("fastscan.zig");
 const FastScanIndex = fastscan.FastScanIndex;
 const persistence = @import("persistence.zig");
+pub const Metric = persistence.MetricKind;
 pub const filter = @import("filter.zig");
 
 const STORAGE_MODE: []const u8 = config.storage_mode;
@@ -319,6 +320,232 @@ const VectorOps = struct {
         return 1.0 - dotFast(a, b);
     }
 
+    fn l2SquaredScalar(a: []const f32, b: []const f32) f32 {
+        var sum: f32 = 0.0;
+        for (a, b) |av, bv| {
+            const d = av - bv;
+            sum += d * d;
+        }
+        return sum;
+    }
+
+    fn l2SquaredAVX2(a: []const f32, b: []const f32) f32 {
+        std.debug.assert(a.len == b.len);
+        const vec_size = 8;
+        const simd_len = a.len - (a.len % vec_size);
+
+        var acc1: @Vector(8, f32) = @splat(0.0);
+        var acc2: @Vector(8, f32) = @splat(0.0);
+        var acc3: @Vector(8, f32) = @splat(0.0);
+        var acc4: @Vector(8, f32) = @splat(0.0);
+
+        var i: usize = 0;
+        const unroll_len = simd_len - (simd_len % 32);
+        while (i < unroll_len) : (i += 32) {
+            const d1 = @as(@Vector(8, f32), a[i..][0..8].*) - @as(@Vector(8, f32), b[i..][0..8].*);
+            acc1 = @mulAdd(@Vector(8, f32), d1, d1, acc1);
+
+            const d2 = @as(@Vector(8, f32), a[i + 8 ..][0..8].*) - @as(@Vector(8, f32), b[i + 8 ..][0..8].*);
+            acc2 = @mulAdd(@Vector(8, f32), d2, d2, acc2);
+
+            const d3 = @as(@Vector(8, f32), a[i + 16 ..][0..8].*) - @as(@Vector(8, f32), b[i + 16 ..][0..8].*);
+            acc3 = @mulAdd(@Vector(8, f32), d3, d3, acc3);
+
+            const d4 = @as(@Vector(8, f32), a[i + 24 ..][0..8].*) - @as(@Vector(8, f32), b[i + 24 ..][0..8].*);
+            acc4 = @mulAdd(@Vector(8, f32), d4, d4, acc4);
+        }
+
+        while (i < simd_len) : (i += vec_size) {
+            const d = @as(@Vector(8, f32), a[i..][0..8].*) - @as(@Vector(8, f32), b[i..][0..8].*);
+            acc1 = @mulAdd(@Vector(8, f32), d, d, acc1);
+        }
+
+        var sum: f32 = @reduce(.Add, (acc1 + acc2) + (acc3 + acc4));
+        while (i < a.len) : (i += 1) {
+            const d = a[i] - b[i];
+            sum += d * d;
+        }
+        return sum;
+    }
+
+    fn l2SquaredAVX512(a: []const f32, b: []const f32) f32 {
+        std.debug.assert(a.len == b.len);
+        const vec_size = 16;
+        const simd_len = a.len - (a.len % vec_size);
+
+        var acc1: @Vector(16, f32) = @splat(0.0);
+        var acc2: @Vector(16, f32) = @splat(0.0);
+        var acc3: @Vector(16, f32) = @splat(0.0);
+        var acc4: @Vector(16, f32) = @splat(0.0);
+
+        var i: usize = 0;
+        const unroll_len = simd_len - (simd_len % 64);
+        while (i < unroll_len) : (i += 64) {
+            const d1 = @as(@Vector(16, f32), a[i..][0..16].*) - @as(@Vector(16, f32), b[i..][0..16].*);
+            acc1 = @mulAdd(@Vector(16, f32), d1, d1, acc1);
+
+            const d2 = @as(@Vector(16, f32), a[i + 16 ..][0..16].*) - @as(@Vector(16, f32), b[i + 16 ..][0..16].*);
+            acc2 = @mulAdd(@Vector(16, f32), d2, d2, acc2);
+
+            const d3 = @as(@Vector(16, f32), a[i + 32 ..][0..16].*) - @as(@Vector(16, f32), b[i + 32 ..][0..16].*);
+            acc3 = @mulAdd(@Vector(16, f32), d3, d3, acc3);
+
+            const d4 = @as(@Vector(16, f32), a[i + 48 ..][0..16].*) - @as(@Vector(16, f32), b[i + 48 ..][0..16].*);
+            acc4 = @mulAdd(@Vector(16, f32), d4, d4, acc4);
+        }
+
+        while (i < simd_len) : (i += vec_size) {
+            const d = @as(@Vector(16, f32), a[i..][0..16].*) - @as(@Vector(16, f32), b[i..][0..16].*);
+            acc1 = @mulAdd(@Vector(16, f32), d, d, acc1);
+        }
+
+        var sum: f32 = @reduce(.Add, (acc1 + acc2) + (acc3 + acc4));
+        while (i < a.len) : (i += 1) {
+            const d = a[i] - b[i];
+            sum += d * d;
+        }
+        return sum;
+    }
+
+    fn l2SquaredNEON(a: []const f32, b: []const f32) f32 {
+        std.debug.assert(a.len == b.len);
+        const vec_size = 4;
+        const simd_len = a.len - (a.len % vec_size);
+
+        var acc1: @Vector(4, f32) = @splat(0.0);
+        var acc2: @Vector(4, f32) = @splat(0.0);
+        var acc3: @Vector(4, f32) = @splat(0.0);
+        var acc4: @Vector(4, f32) = @splat(0.0);
+
+        var i: usize = 0;
+        const unroll_len = simd_len - (simd_len % 16);
+        while (i < unroll_len) : (i += 16) {
+            const d1 = @as(@Vector(4, f32), a[i..][0..4].*) - @as(@Vector(4, f32), b[i..][0..4].*);
+            acc1 = @mulAdd(@Vector(4, f32), d1, d1, acc1);
+            const d2 = @as(@Vector(4, f32), a[i + 4 ..][0..4].*) - @as(@Vector(4, f32), b[i + 4 ..][0..4].*);
+            acc2 = @mulAdd(@Vector(4, f32), d2, d2, acc2);
+            const d3 = @as(@Vector(4, f32), a[i + 8 ..][0..4].*) - @as(@Vector(4, f32), b[i + 8 ..][0..4].*);
+            acc3 = @mulAdd(@Vector(4, f32), d3, d3, acc3);
+            const d4 = @as(@Vector(4, f32), a[i + 12 ..][0..4].*) - @as(@Vector(4, f32), b[i + 12 ..][0..4].*);
+            acc4 = @mulAdd(@Vector(4, f32), d4, d4, acc4);
+        }
+
+        while (i < simd_len) : (i += vec_size) {
+            const d = @as(@Vector(4, f32), a[i..][0..4].*) - @as(@Vector(4, f32), b[i..][0..4].*);
+            acc1 = @mulAdd(@Vector(4, f32), d, d, acc1);
+        }
+
+        var sum: f32 = @reduce(.Add, (acc1 + acc2) + (acc3 + acc4));
+        while (i < a.len) : (i += 1) {
+            const d = a[i] - b[i];
+            sum += d * d;
+        }
+        return sum;
+    }
+
+    /// SIMD-accelerated exact squared L2 distance ||a - b||^2.
+    pub inline fn l2SquaredFast(a: []const f32, b: []const f32) f32 {
+        std.debug.assert(a.len == b.len);
+        return switch (builtin.cpu.arch) {
+            .x86_64 => blk: {
+                if (std.Target.x86.featureSetHas(builtin.cpu.features, .avx512f)) {
+                    break :blk l2SquaredAVX512(a, b);
+                }
+                if (std.Target.x86.featureSetHas(builtin.cpu.features, .avx2)) {
+                    break :blk l2SquaredAVX2(a, b);
+                }
+                break :blk l2SquaredScalar(a, b);
+            },
+            .aarch64 => l2SquaredNEON(a, b),
+            else => l2SquaredScalar(a, b),
+        };
+    }
+
+    fn l2SquaredF16(a: []const f16, b: []const f16) f32 {
+        std.debug.assert(a.len == b.len);
+        const vec_len = 16;
+        const VF16 = @Vector(vec_len, f16);
+        const VF32 = @Vector(vec_len, f32);
+
+        var acc: VF32 = @splat(0.0);
+        var i: usize = 0;
+        while (i + vec_len <= a.len) : (i += vec_len) {
+            const va: VF32 = @floatCast(@as(VF16, a[i..][0..vec_len].*));
+            const vb: VF32 = @floatCast(@as(VF16, b[i..][0..vec_len].*));
+            const d = va - vb;
+            acc = @mulAdd(VF32, d, d, acc);
+        }
+        var sum: f32 = @reduce(.Add, acc);
+        while (i < a.len) : (i += 1) {
+            const d = @as(f32, @floatCast(a[i])) - @as(f32, @floatCast(b[i]));
+            sum += d * d;
+        }
+        return sum;
+    }
+
+    fn l2SquaredQueryF16(query: []const f32, stored: []const f16) f32 {
+        std.debug.assert(query.len == stored.len);
+        const vec_len = 16;
+        const VF16 = @Vector(vec_len, f16);
+        const VF32 = @Vector(vec_len, f32);
+
+        var acc: VF32 = @splat(0.0);
+        var i: usize = 0;
+        while (i + vec_len <= query.len) : (i += vec_len) {
+            const qv: VF32 = query[i..][0..vec_len].*;
+            const sv: VF32 = @floatCast(@as(VF16, stored[i..][0..vec_len].*));
+            const d = qv - sv;
+            acc = @mulAdd(VF32, d, d, acc);
+        }
+        var sum: f32 = @reduce(.Add, acc);
+        while (i < query.len) : (i += 1) {
+            const d = query[i] - @as(f32, @floatCast(stored[i]));
+            sum += d * d;
+        }
+        return sum;
+    }
+
+    fn l2SquaredI8Scaled(a: []const i8, scale_a: f32, b: []const i8, scale_b: f32) f32 {
+        std.debug.assert(a.len == b.len);
+        var sum: f32 = 0.0;
+        for (a, b) |av, bv| {
+            const d = @as(f32, @floatFromInt(av)) * scale_a - @as(f32, @floatFromInt(bv)) * scale_b;
+            sum += d * d;
+        }
+        return sum;
+    }
+
+    fn l2SquaredQueryI8Scaled(query: []const f32, stored: []const i8, scale: f32) f32 {
+        std.debug.assert(query.len == stored.len);
+        var sum: f32 = 0.0;
+        for (query, stored) |qv, sv| {
+            const d = qv - @as(f32, @floatFromInt(sv)) * scale;
+            sum += d * d;
+        }
+        return sum;
+    }
+
+    pub inline fn l2SquaredStorage(a: []const StorageScalar, scale_a: f32, b: []const StorageScalar, scale_b: f32) f32 {
+        std.debug.assert(a.len == b.len);
+        if (comptime StorageScalar == f32) return l2SquaredFast(a, b);
+        if (comptime StorageScalar == f16) return l2SquaredF16(a, b);
+        return l2SquaredI8Scaled(a, scale_a, b, scale_b);
+    }
+
+    pub inline fn l2SquaredQueryStorage(query: []const f32, stored: []const StorageScalar, stored_scale: f32) f32 {
+        std.debug.assert(query.len == stored.len);
+        if (comptime StorageScalar == f32) return l2SquaredFast(query, stored);
+        if (comptime StorageScalar == f16) return l2SquaredQueryF16(query, stored);
+        return l2SquaredQueryI8Scaled(query, stored, stored_scale);
+    }
+
+    pub inline fn normSqStorage(v: []const StorageScalar, scale: f32) f32 {
+        if (comptime StorageScalar == f32) return dotFast(v, v);
+        if (comptime StorageScalar == f16) return dotF16(v, v);
+        const dot_i32 = dotI8(v, v);
+        return @as(f32, @floatFromInt(dot_i32)) * (scale * scale);
+    }
+
     pub inline fn toF32(v: StorageScalar) f32 {
         if (comptime StorageScalar == f32) return v;
         if (comptime StorageScalar == f16) return @as(f32, @floatCast(v));
@@ -511,15 +738,15 @@ const VectorOps = struct {
         const VF16 = @Vector(vec_len, f16);
         const VF32 = @Vector(vec_len, f32);
 
-        var sum: f32 = 0.0;
+        var acc: VF32 = @splat(0.0);
         var i: usize = 0;
         while (i + vec_len <= a.len) : (i += vec_len) {
-            const va = @as(VF16, a[i..][0..vec_len].*);
-            const vb = @as(VF16, b[i..][0..vec_len].*);
-            const prod = @as(VF32, @floatCast(va * vb));
-            sum += @reduce(.Add, prod);
+            const va: VF32 = @floatCast(@as(VF16, a[i..][0..vec_len].*));
+            const vb: VF32 = @floatCast(@as(VF16, b[i..][0..vec_len].*));
+            acc = @mulAdd(VF32, va, vb, acc);
         }
 
+        var sum: f32 = @reduce(.Add, acc);
         while (i < a.len) : (i += 1) {
             sum += @as(f32, @floatCast(a[i])) * @as(f32, @floatCast(b[i]));
         }
@@ -915,12 +1142,22 @@ const VectorStorage = struct {
     use_mmap: bool,
     /// When true, `data` points into an external read-only mmap region owned by VectorDB.
     borrowed: bool = false,
+    /// When true (cosine metric), stored vectors are L2-normalized on ingest.
+    /// When false (L2 metric), raw unnormalized vectors are preserved.
+    normalize_vectors: bool = true,
+    /// Per-vector dequantization scale when StorageScalar == i8 and !normalize_vectors.
+    storage_scales: std.ArrayList(f32),
+    mmap_storage_scales: []const f32 = &[_]f32{},
     // Quantization support for memory efficiency
     quantized_data: ?[]align(CACHE_LINE_SIZE) u8,
     use_quantization: bool,
     quantization_bits: u8,
 
     pub fn init(allocator: mem.Allocator, dimension: usize, initial_capacity: usize) !VectorStorage {
+        return initWithNormalize(allocator, dimension, initial_capacity, true);
+    }
+
+    pub fn initWithNormalize(allocator: mem.Allocator, dimension: usize, initial_capacity: usize, normalize_vectors: bool) !VectorStorage {
         var storage = VectorStorage{
             .allocator = allocator,
             .file = null,
@@ -934,6 +1171,9 @@ const VectorStorage = struct {
             .use_slabs = true,
             .use_mmap = false,
             .borrowed = false,
+            .normalize_vectors = normalize_vectors,
+            .storage_scales = std.ArrayList(f32).init(allocator),
+            .mmap_storage_scales = &[_]f32{},
             .quantized_data = null,
             .use_quantization = false,
             .quantization_bits = 8,
@@ -952,6 +1192,10 @@ const VectorStorage = struct {
     }
 
     pub fn initWithFile(allocator: mem.Allocator, path: []const u8, dimension: usize) !VectorStorage {
+        return initWithFileAndNormalize(allocator, path, dimension, true);
+    }
+
+    pub fn initWithFileAndNormalize(allocator: mem.Allocator, path: []const u8, dimension: usize, normalize_vectors: bool) !VectorStorage {
         const file = try fs.cwd().createFile(path, .{ .read = true });
         errdefer file.close();
 
@@ -973,6 +1217,9 @@ const VectorStorage = struct {
             .use_slabs = false,
             .use_mmap = initial_size >= MMAP_THRESHOLD,
             .borrowed = false,
+            .normalize_vectors = normalize_vectors,
+            .storage_scales = std.ArrayList(f32).init(allocator),
+            .mmap_storage_scales = &[_]f32{},
             .quantized_data = null,
             .use_quantization = false,
             .quantization_bits = 8,
@@ -995,6 +1242,8 @@ const VectorStorage = struct {
         dimension: usize,
         count: usize,
         data: []align(VECTOR_ALIGNMENT) u8,
+        normalize_vectors: bool,
+        mmap_storage_scales: []const f32,
     ) VectorStorage {
         return .{
             .allocator = allocator,
@@ -1009,6 +1258,9 @@ const VectorStorage = struct {
             .use_slabs = false,
             .use_mmap = false,
             .borrowed = true,
+            .normalize_vectors = normalize_vectors,
+            .storage_scales = std.ArrayList(f32).init(allocator),
+            .mmap_storage_scales = mmap_storage_scales,
             .quantized_data = null,
             .use_quantization = false,
             .quantization_bits = 8,
@@ -1016,6 +1268,7 @@ const VectorStorage = struct {
     }
 
     pub fn deinit(self: *VectorStorage) void {
+        self.storage_scales.deinit();
         if (self.borrowed) {
             self.slabs.deinit();
             return;
@@ -1052,7 +1305,16 @@ const VectorStorage = struct {
         }
     }
 
-    fn writeVectorNormalizedAt(self: *VectorStorage, idx: usize, vector: []const f32) void {
+    pub inline fn getStorageScale(self: VectorStorage, idx: usize) f32 {
+        if (comptime StorageScalar != i8) return 1.0;
+        if (self.normalize_vectors) return INT8_INV_SCALE;
+        if (self.borrowed) {
+            return if (idx < self.mmap_storage_scales.len) self.mmap_storage_scales[idx] else INT8_INV_SCALE;
+        }
+        return if (idx < self.storage_scales.items.len) self.storage_scales.items[idx] else INT8_INV_SCALE;
+    }
+
+    fn writeVectorAt(self: *VectorStorage, idx: usize, vector: []const f32) void {
         std.debug.assert(idx < self.capacity);
         std.debug.assert(vector.len == self.dimension);
 
@@ -1068,6 +1330,20 @@ const VectorStorage = struct {
             break :blk self.data[offset..][0..vector_size];
         };
         const dest_storage = @as([*]StorageScalar, @ptrCast(@alignCast(dest.ptr)))[0..vector.len];
+
+        if (!self.normalize_vectors) {
+            if (comptime StorageScalar == f32) {
+                @memcpy(dest_storage, vector);
+            } else if (comptime StorageScalar == f16) {
+                for (vector, 0..) |v, i| {
+                    dest_storage[i] = @as(StorageScalar, @floatCast(v));
+                }
+            } else {
+                const sc = VectorOps.quantizeBatchScaled(vector, dest_storage);
+                self.storage_scales.items[idx] = sc;
+            }
+            return;
+        }
 
         const sum = VectorOps.dotFast(vector, vector); // SIMD squared norm
         const inv_norm: f32 = if (sum > 0) 1.0 / @sqrt(sum) else 1.0;
@@ -1104,7 +1380,14 @@ const VectorStorage = struct {
         }
 
         const idx = self.count;
-        self.writeVectorNormalizedAt(idx, vector);
+        if (comptime StorageScalar == i8) {
+            if (!self.normalize_vectors) {
+                if (self.storage_scales.items.len <= idx) {
+                    try self.storage_scales.resize(idx + 1);
+                }
+            }
+        }
+        self.writeVectorAt(idx, vector);
         self.count += 1;
         return idx;
     }
@@ -1145,6 +1428,11 @@ const VectorStorage = struct {
             break :blk self.slabs.items[slab_idx][in_slab * vector_size ..][0..vector_size];
         } else self.data[dst_idx * vector_size ..][0..vector_size];
         @memcpy(dst, src);
+        if (comptime StorageScalar == i8) {
+            if (!self.normalize_vectors and dst_idx < self.storage_scales.items.len and src_idx < self.storage_scales.items.len) {
+                self.storage_scales.items[dst_idx] = self.storage_scales.items[src_idx];
+            }
+        }
     }
 
     fn getVectorBytesMut(self: *VectorStorage, idx: usize) []u8 {
@@ -1208,7 +1496,7 @@ const VectorStorage = struct {
         self.capacity = new_capacity;
     }
 
-    /// Parallel batch append with in-place normalization into pre-allocated storage.
+    /// Parallel batch append with optional in-place normalization into pre-allocated storage.
     pub fn appendBatchNormalized(self: *VectorStorage, vectors: []const []const f32) !usize {
         if (self.borrowed) return error.ReadOnlyIndex;
         const start_idx = self.count;
@@ -1219,6 +1507,11 @@ const VectorStorage = struct {
         }
 
         try self.reserveCapacity(vectors.len);
+        if (comptime StorageScalar == i8) {
+            if (!self.normalize_vectors) {
+                try self.storage_scales.resize(start_idx + vectors.len);
+            }
+        }
 
         const cpu_count = configuredCpuCount();
         const thread_count = @max(1, @min(cpu_count, vectors.len));
@@ -1234,7 +1527,7 @@ const VectorStorage = struct {
 
                 fn run(ctx: @This()) void {
                     for (ctx.vectors, 0..) |vector, i| {
-                        ctx.storage.writeVectorNormalizedAt(ctx.base_idx + i, vector);
+                        ctx.storage.writeVectorAt(ctx.base_idx + i, vector);
                     }
                 }
             };
@@ -1255,7 +1548,7 @@ const VectorStorage = struct {
             for (threads) |thread| thread.join();
         } else {
             for (vectors, 0..) |vector, i| {
-                self.writeVectorNormalizedAt(start_idx + i, vector);
+                self.writeVectorAt(start_idx + i, vector);
             }
         }
 
@@ -1524,7 +1817,9 @@ const HNSWIndex = struct {
     /// kernels (4x less memory traffic than f32). Owned by VectorDB.
     build_codes: []const i8,
     build_scales: []const f32,
+    build_norms_sq: []const f32,
     build_dim: usize,
+    metric: Metric,
     m: usize, // Max connections per layer
     ef_construction: usize,
     ml: f64, // Level multiplier
@@ -1562,7 +1857,9 @@ const HNSWIndex = struct {
             .mmap_upper_edges = &[_]u32{},
             .build_codes = &[_]i8{},
             .build_scales = &[_]f32{},
+            .build_norms_sq = &[_]f32{},
             .build_dim = 0,
+            .metric = .cosine,
             .m = m,
             .ef_construction = ef_construction,
             .ml = 1.0 / @log(@as(f64, @floatFromInt(@max(m, 2)))),
@@ -1970,7 +2267,8 @@ const HNSWIndex = struct {
     ) usize {
         if (candidates.len <= 1) return @min(candidates.len, m_max);
 
-        const use_q = self.build_codes.len > 0 and self.build_scales.len > 0;
+        const is_l2 = self.metric == .l2;
+        const use_q = self.build_codes.len > 0 and self.build_scales.len > 0 and (!is_l2 or self.build_norms_sq.len > 0);
         const qdim = self.build_dim;
 
         var selected_count: usize = 0;
@@ -1983,16 +2281,25 @@ const HNSWIndex = struct {
 
             var discard = false;
             const cand_vec = if (use_q) &[_]StorageScalar{} else storage.getVector(cand.idx);
+            const cand_ss = if (!use_q and is_l2) storage.getStorageScale(cand.idx) else 1.0;
             const cand_q = if (use_q) self.build_codes[cand.idx * qdim ..][0..qdim] else &[_]i8{};
             const cand_scale = if (use_q) self.build_scales[cand.idx] else 0.0;
+            const cand_norm_sq = if (use_q and is_l2) self.build_norms_sq[cand.idx] else 0.0;
             const cand_bias = if (use_q) VectorOps.sumI8(cand_q) << 7 else 0;
 
             for (candidates[0..selected_count]) |selected| {
                 const dist_to_selected = if (use_q) blk: {
                     const sel_q = self.build_codes[selected.idx * qdim ..][0..qdim];
                     const dot = VectorOps.dotI8WithBias(cand_q, cand_bias, sel_q);
-                    break :blk 1.0 - @as(f32, @floatFromInt(dot)) * (cand_scale * self.build_scales[selected.idx]);
-                } else VectorOps.cosineDistanceStorage(cand_vec, storage.getVector(selected.idx));
+                    const dot_f = @as(f32, @floatFromInt(dot)) * (cand_scale * self.build_scales[selected.idx]);
+                    if (is_l2) {
+                        break :blk @max(0.0, cand_norm_sq + self.build_norms_sq[selected.idx] - 2.0 * dot_f);
+                    }
+                    break :blk 1.0 - dot_f;
+                } else if (is_l2)
+                    VectorOps.l2SquaredStorage(cand_vec, cand_ss, storage.getVector(selected.idx), storage.getStorageScale(selected.idx))
+                else
+                    VectorOps.cosineDistanceStorage(cand_vec, storage.getVector(selected.idx));
 
                 if (dist_to_selected < cand.distance) {
                     discard = true;
@@ -2108,10 +2415,13 @@ const HNSWIndex = struct {
         if (idx == old_entry) return;
 
         const vector = storage.getVector(idx);
-        const use_q = self.build_codes.len > 0 and self.build_scales.len > 0;
+        const vec_storage_scale = storage.getStorageScale(idx);
+        const is_l2 = self.metric == .l2;
+        const use_q = self.build_codes.len > 0 and self.build_scales.len > 0 and (!is_l2 or self.build_norms_sq.len > idx);
         const qdim = self.build_dim;
         const query_q8 = if (use_q) self.build_codes[idx * qdim ..][0..qdim] else &[_]i8{};
         const query_scale = if (use_q) self.build_scales[idx] else 0.0;
+        const query_norm_sq = if (use_q and is_l2) self.build_norms_sq[idx] else 0.0;
         const query_bias = if (use_q) VectorOps.sumI8(query_q8) << 7 else 0;
         var current_entry = old_entry;
 
@@ -2122,9 +2432,9 @@ const HNSWIndex = struct {
             var l: usize = entry_level;
             while (l > level) : (l -= 1) {
                 const nearest_at_level = if (use_q)
-                    try self.searchLayerI8(query_q8, query_scale, query_bias, self.build_codes, self.build_scales, qdim, current_entry, 1, l)
+                    try self.searchLayerI8(query_q8, query_scale, query_bias, query_norm_sq, self.build_codes, self.build_scales, self.build_norms_sq, qdim, current_entry, 1, l)
                 else
-                    try self.searchLayerInsert(vector, current_entry, 1, l, storage);
+                    try self.searchLayerInsert(vector, vec_storage_scale, current_entry, 1, l, storage);
                 if (nearest_at_level.len > 0) {
                     current_entry = nearest_at_level[0].idx;
                 }
@@ -2140,9 +2450,9 @@ const HNSWIndex = struct {
                 defer if (!holds_exclusive) self.build_rwlock.unlockShared();
 
                 const nearest = if (use_q)
-                    try self.searchLayerI8(query_q8, query_scale, query_bias, self.build_codes, self.build_scales, qdim, current_entry, self.ef_construction, link_level)
+                    try self.searchLayerI8(query_q8, query_scale, query_bias, query_norm_sq, self.build_codes, self.build_scales, self.build_norms_sq, qdim, current_entry, self.ef_construction, link_level)
                 else
-                    try self.searchLayerInsert(vector, current_entry, self.ef_construction, link_level, storage);
+                    try self.searchLayerInsert(vector, vec_storage_scale, current_entry, self.ef_construction, link_level, storage);
                 const ctx = if (tl_search_owner == self and tl_search_context != null)
                     tl_search_context.?
                 else
@@ -2255,6 +2565,7 @@ const HNSWIndex = struct {
     fn searchLayerInsert(
         self: *HNSWIndex,
         query: []const StorageScalar,
+        query_storage_scale: f32,
         entry: usize,
         num_closest: usize,
         layer: usize,
@@ -2268,11 +2579,15 @@ const HNSWIndex = struct {
         const w_items = ctx.w; // sorted ascending (worst at end)
         var c_len: usize = 0;
         var w_len: usize = 0;
+        const is_l2 = self.metric == .l2;
 
         // L1-resident bloom filter: 32KB on stack, zero-init
         var bloom: BloomFilter = @splat(0);
 
-        const entry_dist = VectorOps.cosineDistanceStorage(query, storage.getVector(entry));
+        const entry_dist = if (is_l2)
+            VectorOps.l2SquaredStorage(query, query_storage_scale, storage.getVector(entry), storage.getStorageScale(entry))
+        else
+            VectorOps.cosineDistanceStorage(query, storage.getVector(entry));
         const entry_item = SearchItem{ .idx = entry, .distance = entry_dist };
         sortedInsertDesc(c_items, &c_len, entry_item);
         sortedInsertAsc(w_items, &w_len, ef, entry_item);
@@ -2304,7 +2619,10 @@ const HNSWIndex = struct {
                     @prefetch(@as([*]const u8, @ptrCast(&self.nodes.items[ahead_id])), .{ .rw = .read, .locality = 1, .cache = .data });
                 }
 
-                const dist = VectorOps.cosineDistanceStorage(query, storage.getVector(neighbor));
+                const dist = if (is_l2)
+                    VectorOps.l2SquaredStorage(query, query_storage_scale, storage.getVector(neighbor), storage.getStorageScale(neighbor))
+                else
+                    VectorOps.cosineDistanceStorage(query, storage.getVector(neighbor));
 
                 if (w_len < ef or dist < sortedWorstDist(w_items, w_len)) {
                     sortedInsertDesc(c_items, &c_len, .{ .idx = neighbor, .distance = dist });
@@ -2333,10 +2651,14 @@ const HNSWIndex = struct {
         const w_items = ctx.w; // sorted ascending (worst at end)
         var c_len: usize = 0;
         var w_len: usize = 0;
+        const is_l2 = self.metric == .l2;
 
         var bloom: BloomFilter = @splat(0);
 
-        const entry_dist = VectorOps.cosineDistanceQueryStorage(query, storage.getVector(entry));
+        const entry_dist = if (is_l2)
+            VectorOps.l2SquaredQueryStorage(query, storage.getVector(entry), storage.getStorageScale(entry))
+        else
+            VectorOps.cosineDistanceQueryStorage(query, storage.getVector(entry));
         const entry_item = SearchItem{ .idx = entry, .distance = entry_dist };
         sortedInsertDesc(c_items, &c_len, entry_item);
         sortedInsertAsc(w_items, &w_len, ef, entry_item);
@@ -2360,7 +2682,10 @@ const HNSWIndex = struct {
                     if (isVisited(&bloom, visited, neighbor, mark)) continue;
                     markVisited(&bloom, visited, neighbor, mark);
 
-                    const dist = VectorOps.cosineDistanceQueryStorage(query, storage.getVector(neighbor));
+                    const dist = if (is_l2)
+                        VectorOps.l2SquaredQueryStorage(query, storage.getVector(neighbor), storage.getStorageScale(neighbor))
+                    else
+                        VectorOps.cosineDistanceQueryStorage(query, storage.getVector(neighbor));
 
                     if (w_len < ef or dist < sortedWorstDist(w_items, w_len)) {
                         sortedInsertDesc(c_items, &c_len, .{ .idx = neighbor, .distance = dist });
@@ -2381,7 +2706,10 @@ const HNSWIndex = struct {
                     if (isVisited(&bloom, visited, neighbor, mark)) continue;
                     markVisited(&bloom, visited, neighbor, mark);
 
-                    const dist = VectorOps.cosineDistanceQueryStorage(query, storage.getVector(neighbor));
+                    const dist = if (is_l2)
+                        VectorOps.l2SquaredQueryStorage(query, storage.getVector(neighbor), storage.getStorageScale(neighbor))
+                    else
+                        VectorOps.cosineDistanceQueryStorage(query, storage.getVector(neighbor));
 
                     if (w_len < ef or dist < sortedWorstDist(w_items, w_len)) {
                         sortedInsertDesc(c_items, &c_len, .{ .idx = neighbor, .distance = dist });
@@ -2429,8 +2757,10 @@ const HNSWIndex = struct {
         query_q8: []const i8,
         query_scale: f32,
         query_bias: i32,
+        query_norm_sq: f32,
         quantized_vectors: []const i8,
         quantized_scales: []const f32,
+        vector_norms_sq: []const f32,
         dim: usize,
         entry: usize,
         num_closest: usize,
@@ -2449,10 +2779,12 @@ const HNSWIndex = struct {
         const stride = self.flat0_stride;
         const edges = self.flat0_edges;
         const lens = self.flat0_lens;
+        const is_l2 = self.metric == .l2 and vector_norms_sq.len > 0;
 
         const entry_q = quantized_vectors[entry * dim ..][0..dim];
         const entry_dot = VectorOps.dotI8WithBias(query_q8, query_bias, entry_q);
-        const entry_dist = 1.0 - @as(f32, @floatFromInt(entry_dot)) * (query_scale * quantized_scales[entry]);
+        const entry_dot_f = @as(f32, @floatFromInt(entry_dot)) * (query_scale * quantized_scales[entry]);
+        const entry_dist = if (is_l2) @max(0.0, query_norm_sq + vector_norms_sq[entry] - 2.0 * entry_dot_f) else 1.0 - entry_dot_f;
         pool[0] = .{ .distance = entry_dist, .id_flag = @intCast(entry) };
         pool_len = 1;
         bitsetSet(bits, dirty, &dirty_len, entry);
@@ -2495,7 +2827,8 @@ const HNSWIndex = struct {
                 const neighbor: usize = nb32;
                 const qvec = quantized_vectors[neighbor * dim ..][0..dim];
                 const dot_i32 = VectorOps.dotI8WithBias(query_q8, query_bias, qvec);
-                const dist = 1.0 - @as(f32, @floatFromInt(dot_i32)) * (query_scale * quantized_scales[neighbor]);
+                const dot_f = @as(f32, @floatFromInt(dot_i32)) * (query_scale * quantized_scales[neighbor]);
+                const dist = if (is_l2) @max(0.0, query_norm_sq + vector_norms_sq[neighbor] - 2.0 * dot_f) else 1.0 - dot_f;
 
                 if (poolInsert(pool, &pool_len, ef, &cur, dist, neighbor)) {
                     @prefetch(edges.ptr + neighbor * stride, .{ .rw = .read, .locality = 1, .cache = .data });
@@ -2550,7 +2883,7 @@ const HNSWIndex = struct {
         const stop_mult: f32 = (1.0 + eps) * (1.0 + eps);
         const ins_mult: f32 = (1.0 + eps * 1.35) * (1.0 + eps * 1.35);
         const offset_in_scores: f32 = if (use_eps) lut.offset / lut.inv_scale else 0.0;
-        const min_d2_in_scores: f32 = if (use_eps) 0.04 / lut.inv_scale else 0.0;
+        const min_d2_in_scores: f32 = if (use_eps and self.metric == .cosine) 0.04 / lut.inv_scale else 0.0;
 
         const entry_score: u16 = fs_idx.scoreSingleNode(lut, entry);
         pool[0] = .{ .distance = @floatFromInt(entry_score), .id_flag = @intCast(entry) };
@@ -2745,7 +3078,7 @@ const HNSWIndex = struct {
         const eps: f32 = 0.0055 * @sqrt(@as(f32, @floatFromInt(ef_nav)));
         const stop_mult: f32 = (1.0 + eps) * (1.0 + eps);
         const offset_in_scores: f32 = if (use_eps) lut.offset / lut.inv_scale else 0.0;
-        const min_d2_in_scores: f32 = if (use_eps) 0.04 / lut.inv_scale else 0.0;
+        const min_d2_in_scores: f32 = if (use_eps and self.metric == .cosine) 0.04 / lut.inv_scale else 0.0;
 
         const entry_score: u16 = fs_idx.scoreSingleNode(lut, entry);
         pool[0] = .{ .distance = @floatFromInt(entry_score), .id_flag = @intCast(entry) };
@@ -2849,8 +3182,10 @@ const HNSWIndex = struct {
         query_q8: []const i8,
         query_scale: f32,
         query_bias: i32,
+        query_norm_sq: f32,
         quantized_vectors: []const i8,
         quantized_scales: []const f32,
+        vector_norms_sq: []const f32,
         dim: usize,
         entry: usize,
         num_closest: usize,
@@ -2866,10 +3201,12 @@ const HNSWIndex = struct {
         const pool = ctx.pool;
         var pool_len: usize = 0;
         var cur: usize = 0;
+        const is_l2 = self.metric == .l2 and vector_norms_sq.len > 0;
 
         const entry_q = quantized_vectors[entry * dim ..][0..dim];
         const entry_dot = VectorOps.dotI8WithBias(query_q8, query_bias, entry_q);
-        const entry_dist = 1.0 - @as(f32, @floatFromInt(entry_dot)) * (query_scale * quantized_scales[entry]);
+        const entry_dot_f = @as(f32, @floatFromInt(entry_dot)) * (query_scale * quantized_scales[entry]);
+        const entry_dist = if (is_l2) @max(0.0, query_norm_sq + vector_norms_sq[entry] - 2.0 * entry_dot_f) else 1.0 - entry_dot_f;
         pool[0] = .{ .distance = entry_dist, .id_flag = @intCast(entry) };
         pool_len = 1;
         bitsetSet(bits, dirty, &dirty_len, entry);
@@ -2921,7 +3258,8 @@ const HNSWIndex = struct {
                 }
                 const qvec = quantized_vectors[neighbor * dim ..][0..dim];
                 const dot_i32 = VectorOps.dotI8WithBias(query_q8, query_bias, qvec);
-                const dist = 1.0 - @as(f32, @floatFromInt(dot_i32)) * (query_scale * quantized_scales[neighbor]);
+                const dot_f = @as(f32, @floatFromInt(dot_i32)) * (query_scale * quantized_scales[neighbor]);
+                const dist = if (is_l2) @max(0.0, query_norm_sq + vector_norms_sq[neighbor] - 2.0 * dot_f) else 1.0 - dot_f;
                 _ = poolInsert(pool, &pool_len, ef, &cur, dist, neighbor);
             }
         }
@@ -3148,6 +3486,8 @@ pub const VectorDB = struct {
     ivf_postings_is_mmap: bool,
     quantized_vectors: []i8,
     quantized_scales: []f32,
+    vector_norms_sq: []f32,
+    metric: Metric,
     /// Row stride of quantized_vectors: dimension padded up to a multiple of
     /// 64 so the i8 sdot kernel runs whole unrolled iterations with no tail.
     /// Pad lanes are zero and contribute nothing to dot products.
@@ -3210,22 +3550,27 @@ pub const VectorDB = struct {
             ivf_nlist: usize = 0, // 0 => auto
             ivf_probes: usize = IVF_DEFAULT_PROBES,
             ivf_rerank_factor: usize = 8,
+            metric: Metric = .cosine,
         },
     ) !VectorDB {
+        const normalize_vectors = options.metric == .cosine;
         const storage = if (options.file_path) |path|
-            try VectorStorage.initWithFile(allocator, path, dimension)
+            try VectorStorage.initWithFileAndNormalize(allocator, path, dimension, normalize_vectors)
         else
-            try VectorStorage.init(allocator, dimension, options.initial_capacity);
+            try VectorStorage.initWithNormalize(allocator, dimension, options.initial_capacity, normalize_vectors);
 
         const storage_file_path = if (options.file_path) |path|
             try allocator.dupe(u8, path)
         else
             null;
 
+        var index = HNSWIndex.init(allocator, options.index_m, options.index_ef_construction);
+        index.metric = options.metric;
+
         return VectorDB{
             .allocator = allocator,
             .storage = storage,
-            .index = HNSWIndex.init(allocator, options.index_m, options.index_ef_construction),
+            .index = index,
             .metadata = std.AutoHashMap(usize, std.json.Value).init(allocator),
             .search_ef = 128,
             .turbo_enabled = options.enable_turbo,
@@ -3245,6 +3590,8 @@ pub const VectorDB = struct {
             .ivf_postings_is_mmap = false,
             .quantized_vectors = &[_]i8{},
             .quantized_scales = &[_]f32{},
+            .vector_norms_sq = &[_]f32{},
+            .metric = options.metric,
             .code_dim = 0,
             .binary_vectors = &[_]u64{},
             .binary_words_per_vec = (dimension + 63) / 64,
@@ -3286,6 +3633,7 @@ pub const VectorDB = struct {
             if (self.ivf_lengths.len > 0) self.allocator.free(self.ivf_lengths);
             if (self.quantized_vectors.len > 0) self.allocator.free(self.quantized_vectors);
             if (self.quantized_scales.len > 0) self.allocator.free(self.quantized_scales);
+            if (self.vector_norms_sq.len > 0) self.allocator.free(self.vector_norms_sq);
             if (self.binary_vectors.len > 0) self.allocator.free(self.binary_vectors);
             if (self.pq_codebook.len > 0) self.allocator.free(self.pq_codebook);
             if (self.pq_codes.len > 0) self.allocator.free(self.pq_codes);
@@ -3375,6 +3723,7 @@ pub const VectorDB = struct {
     fn syncBuildCodes(self: *VectorDB) void {
         self.index.build_codes = self.quantized_vectors;
         self.index.build_scales = self.quantized_scales;
+        self.index.build_norms_sq = self.vector_norms_sq;
         self.index.build_dim = if (self.quantized_vectors.len > 0) self.code_dim else 0;
     }
 
@@ -3388,36 +3737,42 @@ pub const VectorDB = struct {
         const count = self.storage.count;
         const needed = count * cdim;
         const old_len = self.quantized_vectors.len;
-        if (self.code_dim == cdim and old_len >= needed and self.quantized_scales.len >= count) return;
+        const need_norms = self.metric == .l2;
+        if (self.code_dim == cdim and old_len >= needed and self.quantized_scales.len >= count and (!need_norms or self.vector_norms_sq.len >= count)) return;
 
         // Stride change (e.g. legacy path wrote unpadded rows): re-encode all.
-        const start_vec = if (self.code_dim == cdim and self.quantized_scales.len == old_len / cdim) old_len / cdim else 0;
+        const start_vec = if (self.code_dim == cdim and self.quantized_scales.len == old_len / cdim and (!need_norms or self.vector_norms_sq.len == old_len / cdim)) old_len / cdim else 0;
 
         const grown = try self.allocator.alloc(i8, needed);
         errdefer self.allocator.free(grown);
         adviseHugePage(@ptrCast(grown.ptr), grown.len);
         const grown_scales = try self.allocator.alloc(f32, count);
         errdefer self.allocator.free(grown_scales);
+        const grown_norms: []f32 = if (need_norms) try self.allocator.alloc(f32, count) else &[_]f32{};
+        errdefer if (grown_norms.len > 0) self.allocator.free(grown_norms);
 
         if (start_vec > 0) {
             @memcpy(grown[0 .. start_vec * cdim], self.quantized_vectors[0 .. start_vec * cdim]);
             @memcpy(grown_scales[0..start_vec], self.quantized_scales[0..start_vec]);
+            if (need_norms) @memcpy(grown_norms[0..start_vec], self.vector_norms_sq[0..start_vec]);
         }
         if (old_len > 0) self.allocator.free(self.quantized_vectors);
         if (self.quantized_scales.len > 0) self.allocator.free(self.quantized_scales);
+        if (self.vector_norms_sq.len > 0) self.allocator.free(self.vector_norms_sq);
         self.quantized_vectors = grown;
         self.quantized_scales = grown_scales;
+        self.vector_norms_sq = grown_norms;
         self.code_dim = cdim;
         self.syncBuildCodes();
 
         @memset(self.quantized_vectors[start_vec * cdim ..], 0);
-        var tmp_f32: [2048]f32 = undefined;
+        var tmp_f32: [4096]f32 = undefined;
         for (start_vec..count) |i| {
             const vec = self.storage.getVector(i);
             const dst = self.quantized_vectors[i * cdim ..][0..dim];
             if (comptime StorageScalar == i8) {
                 @memcpy(dst, vec);
-                self.quantized_scales[i] = INT8_INV_SCALE;
+                self.quantized_scales[i] = self.storage.getStorageScale(i);
             } else if (comptime StorageScalar == f32) {
                 self.quantized_scales[i] = VectorOps.quantizeBatchScaled(vec, dst);
             } else {
@@ -3428,6 +3783,9 @@ pub const VectorDB = struct {
                     for (vec, 0..) |v, d| dst[d] = quantizeValue(VectorOps.toF32(v));
                     self.quantized_scales[i] = INT8_INV_SCALE;
                 }
+            }
+            if (need_norms) {
+                self.vector_norms_sq[i] = VectorOps.normSqStorage(vec, self.storage.getStorageScale(i));
             }
         }
     }
@@ -3579,7 +3937,7 @@ pub const VectorDB = struct {
             var i: usize = 0;
             while (i < count) : (i += 1) {
                 const node_idx = start_idx + i;
-                const is_zero = has_build_scales and self.index.build_scales[node_idx] == 0.0;
+                const is_zero = self.metric == .cosine and has_build_scales and self.index.build_scales[node_idx] == 0.0;
                 if (!is_zero and !found_nonzero) {
                     first_nonzero = node_idx;
                     found_nonzero = true;
@@ -3696,6 +4054,11 @@ pub const VectorDB = struct {
             }
         }
         self.storage.count = new_n;
+        if (comptime StorageScalar == i8) {
+            if (!self.storage.normalize_vectors and self.storage.storage_scales.items.len > new_n) {
+                self.storage.storage_scales.items.len = new_n;
+            }
+        }
         self.internal_to_external.items.len = new_n;
 
         try self.filter_store.compactLive(live_slots[0..new_n]);
@@ -3717,12 +4080,17 @@ pub const VectorDB = struct {
             self.allocator.free(self.quantized_scales);
             self.quantized_scales = &[_]f32{};
         }
+        if (self.vector_norms_sq.len > 0) {
+            self.allocator.free(self.vector_norms_sq);
+            self.vector_norms_sq = &[_]f32{};
+        }
         self.code_dim = 0;
 
         const m = self.index.m;
         const ef_c = self.index.ef_construction;
         self.index.deinit();
         self.index = HNSWIndex.init(self.allocator, m, ef_c);
+        self.index.metric = self.metric;
         self.syncBuildCodes();
 
         if (new_n == 0) {
@@ -3787,6 +4155,10 @@ pub const VectorDB = struct {
                     self.allocator.free(self.quantized_scales);
                     self.quantized_scales = &[_]f32{};
                 }
+                if (self.vector_norms_sq.len > 0) {
+                    self.allocator.free(self.vector_norms_sq);
+                    self.vector_norms_sq = &[_]f32{};
+                }
                 self.syncBuildCodes();
             }
             if (self.binary_vectors.len > 0) {
@@ -3814,15 +4186,18 @@ pub const VectorDB = struct {
             try self.ensureQuantizedCodes();
             try self.compactGraphLayout();
             try self.index.buildFlatLayer0();
-            if (dim <= 2048 and self.index.flat0_edges.len > 0) {
+            if (dim <= 4096 and self.index.flat0_edges.len > 0) {
                 const VecReader = struct {
                     storage: *const VectorStorage,
                     pub fn readF32(ctx: @This(), vid: usize, dst: []f32) void {
                         const raw = ctx.storage.getVector(vid);
                         if (comptime StorageScalar == f32) {
                             @memcpy(dst, raw);
+                        } else if (comptime StorageScalar == f16) {
+                            for (raw, 0..) |v, i| dst[i] = @as(f32, @floatCast(v));
                         } else {
-                            for (raw, 0..) |v, i| dst[i] = VectorOps.toF32(v);
+                            const sc = ctx.storage.getStorageScale(vid);
+                            for (raw, 0..) |v, i| dst[i] = @as(f32, @floatFromInt(v)) * sc;
                         }
                     }
                 };
@@ -3834,6 +4209,7 @@ pub const VectorDB = struct {
                     self.index.flat0_stride,
                     VecReader{ .storage = &self.storage },
                     configuredCpuCount(),
+                    self.metric == .cosine,
                 );
             }
             self.base_count = count;
@@ -4580,9 +4956,17 @@ pub const VectorDB = struct {
             for (0..n) |idx| {
                 @memcpy(self.storage.getVectorBytesMut(idx), vec_copy[idx * vec_size ..][0..vec_size]);
             }
+            if (comptime StorageScalar == i8) {
+                if (!self.storage.normalize_vectors and self.storage.storage_scales.items.len >= n) {
+                    var ss_copy = try self.allocator.alloc(f32, n);
+                    defer self.allocator.free(ss_copy);
+                    for (order, 0..) |old, idx| ss_copy[idx] = self.storage.storage_scales.items[old];
+                    @memcpy(self.storage.storage_scales.items[0..n], ss_copy);
+                }
+            }
         }
 
-        // ── Step 6: Reorder quantized vectors & scales ──
+        // ── Step 6: Reorder quantized vectors, scales & L2 norms ──
         if (self.quantized_vectors.len > 0) {
             const qd = self.code_dim;
             var qv_copy = try self.allocator.alloc(i8, self.quantized_vectors.len);
@@ -4599,6 +4983,14 @@ pub const VectorDB = struct {
                 qs_copy[idx] = self.quantized_scales[old];
             }
             @memcpy(self.quantized_scales[0..n], qs_copy);
+        }
+        if (self.vector_norms_sq.len >= n) {
+            var vn_copy = try self.allocator.alloc(f32, n);
+            defer self.allocator.free(vn_copy);
+            for (order, 0..) |old, idx| {
+                vn_copy[idx] = self.vector_norms_sq[old];
+            }
+            @memcpy(self.vector_norms_sq[0..n], vn_copy);
         }
 
         // ── Step 7: Reorder binary vectors ──
@@ -4788,30 +5180,34 @@ pub const VectorDB = struct {
         return &[_]f32{};
     }
 
-    inline fn distanceToStored(self: *VectorDB, normalized_query: []const f32, query_q8: []const i8, idx: usize) f32 {
+    inline fn distanceToStored(self: *VectorDB, prepared_query: []const f32, query_q8: []const i8, idx: usize) f32 {
+        if (self.metric == .l2) {
+            return VectorOps.l2SquaredQueryStorage(prepared_query, self.storage.getVector(idx), self.storage.getStorageScale(idx));
+        }
         if (comptime StorageScalar == i8) {
             const dot_i32 = VectorOps.dotI8(query_q8, self.storage.getVector(idx));
             return 1.0 - @as(f32, @floatFromInt(dot_i32)) * INT8_INV_SCALE_SQ;
         }
-        return VectorOps.cosineDistanceQueryStorage(normalized_query, self.storage.getVector(idx));
+        return VectorOps.cosineDistanceQueryStorage(prepared_query, self.storage.getVector(idx));
     }
 
-    fn searchBruteForce(self: *VectorDB, normalized_query: []const f32, k: usize) ![]SearchResult {
+    fn searchBruteForce(self: *VectorDB, prepared_query: []const f32, k: usize) ![]SearchResult {
         const result_len = @min(k, self.storage.count);
         var results = try self.allocator.alloc(SearchResult, result_len);
         if (result_len == 0) return results;
 
-        var query_q8_stack: [2048]i8 = undefined;
+        var query_q8_stack: [4096]i8 = undefined;
         var query_q8_heap: []i8 = &[_]i8{};
         defer if (query_q8_heap.len > 0) self.allocator.free(query_q8_heap);
         const query_q8: []const i8 = if (comptime StorageScalar == i8) blk: {
-            const buf = if (normalized_query.len <= query_q8_stack.len) stack: {
-                break :stack query_q8_stack[0..normalized_query.len];
+            if (self.metric == .l2) break :blk &[_]i8{};
+            const buf = if (prepared_query.len <= query_q8_stack.len) stack: {
+                break :stack query_q8_stack[0..prepared_query.len];
             } else heap: {
-                query_q8_heap = try self.allocator.alloc(i8, normalized_query.len);
+                query_q8_heap = try self.allocator.alloc(i8, prepared_query.len);
                 break :heap query_q8_heap;
             };
-            VectorOps.quantizeBatch(normalized_query, buf);
+            VectorOps.quantizeBatch(prepared_query, buf);
             break :blk buf;
         } else &[_]i8{};
 
@@ -4821,7 +5217,7 @@ pub const VectorDB = struct {
 
         var idx: usize = 0;
         while (idx < self.storage.count) : (idx += 1) {
-            const dist = self.distanceToStored(normalized_query, query_q8, idx);
+            const dist = self.distanceToStored(prepared_query, query_q8, idx);
 
             if (filled < result_len) {
                 results[filled] = .{
@@ -4866,32 +5262,33 @@ pub const VectorDB = struct {
         return results;
     }
 
-    fn searchHnsw(self: *VectorDB, normalized_query: []const f32, k: usize) ![]SearchResult {
+    fn searchHnsw(self: *VectorDB, prepared_query: []const f32, k: usize) ![]SearchResult {
         if (self.index.entry_point == null) {
             return try self.allocator.alloc(SearchResult, 0);
         }
 
-        var query_q8_stack: [2048]i8 = undefined;
+        const use_storage_i8 = (comptime StorageScalar == i8) and self.metric == .cosine;
+        var query_q8_stack: [4096]i8 = undefined;
         var query_q8_heap: []i8 = &[_]i8{};
         defer if (query_q8_heap.len > 0) self.allocator.free(query_q8_heap);
-        const query_q8: []const i8 = if (comptime StorageScalar == i8) blk: {
-            const buf = if (normalized_query.len <= query_q8_stack.len) stack: {
-                break :stack query_q8_stack[0..normalized_query.len];
+        const query_q8: []const i8 = if (use_storage_i8) blk: {
+            const buf = if (prepared_query.len <= query_q8_stack.len) stack: {
+                break :stack query_q8_stack[0..prepared_query.len];
             } else heap: {
-                query_q8_heap = try self.allocator.alloc(i8, normalized_query.len);
+                query_q8_heap = try self.allocator.alloc(i8, prepared_query.len);
                 break :heap query_q8_heap;
             };
-            VectorOps.quantizeBatch(normalized_query, buf);
+            VectorOps.quantizeBatch(prepared_query, buf);
             break :blk buf;
         } else &[_]i8{};
 
         const ef = @max(k * 4, self.search_ef);
         self.index.build_rwlock.lockShared();
         defer self.index.build_rwlock.unlockShared();
-        const items = if (comptime StorageScalar == i8)
+        const items = if (use_storage_i8)
             try self.index.searchLayerStorageI8(query_q8, self.index.entry_point.?, ef, 0, &self.storage)
         else
-            try self.index.searchLayer(normalized_query, self.index.entry_point.?, ef, 0, &self.storage);
+            try self.index.searchLayer(prepared_query, self.index.entry_point.?, ef, 0, &self.storage);
         // items is a slice into context buffer – no deallocation needed
 
         const result_len = @min(k, items.len);
@@ -4910,21 +5307,25 @@ pub const VectorDB = struct {
     /// Quantized-graph search: greedy descent through the upper HNSW layers and
     /// a layer-0 search, both over int8 codes (4x less memory traffic + NEON sdot
     /// vs f32), then an exact rerank of the surviving candidates.
-    fn searchGraphQuantized(self: *VectorDB, normalized_query: []const f32, k: usize) ![]SearchResult {
+    fn searchGraphQuantized(self: *VectorDB, prepared_query: []const f32, k: usize) ![]SearchResult {
         const dim = self.storage.dimension;
         const cdim = if (self.code_dim > 0) self.code_dim else dim;
         const qv = self.quantized_vectors;
         const qs = self.quantized_scales;
+        const vn = self.vector_norms_sq;
+        const is_l2 = self.metric == .l2;
+        if (is_l2 and vn.len < self.base_count) return self.searchHnsw(prepared_query, k);
 
-        var query_q8_stack: [2048]i8 = undefined;
+        var query_q8_stack: [4096]i8 = undefined;
         const query_q8 = if (cdim <= query_q8_stack.len)
             query_q8_stack[0..cdim]
         else
             try self.allocator.alloc(i8, cdim);
         defer if (cdim > query_q8_stack.len) self.allocator.free(query_q8);
-        const query_scale = VectorOps.quantizeBatchScaled(normalized_query, query_q8[0..dim]);
+        const query_scale = VectorOps.quantizeBatchScaled(prepared_query, query_q8[0..dim]);
         @memset(query_q8[dim..], 0);
         const query_bias: i32 = VectorOps.sumI8(query_q8) << 7;
+        const query_norm_sq: f32 = if (is_l2) VectorOps.dotFast(prepared_query, prepared_query) else 0.0;
 
         self.index.build_rwlock.lockShared();
         defer self.index.build_rwlock.unlockShared();
@@ -4933,7 +5334,8 @@ pub const VectorDB = struct {
         var entry = self.index.entry_point.?;
         var entry_dist: f32 = blk: {
             const dot = VectorOps.dotI8WithBias(query_q8, query_bias, qv[entry * cdim ..][0..cdim]);
-            break :blk 1.0 - @as(f32, @floatFromInt(dot)) * (query_scale * qs[entry]);
+            const dot_f = @as(f32, @floatFromInt(dot)) * (query_scale * qs[entry]);
+            break :blk if (is_l2) @max(0.0, query_norm_sq + vn[entry] - 2.0 * dot_f) else 1.0 - dot_f;
         };
         var level: usize = self.index.nodeLevel(entry);
         while (level > 0) : (level -= 1) {
@@ -4945,7 +5347,8 @@ pub const VectorDB = struct {
                     for (connections) |nb32| {
                         const neighbor: usize = nb32;
                         const dot = VectorOps.dotI8WithBias(query_q8, query_bias, qv[neighbor * cdim ..][0..cdim]);
-                        const dist = 1.0 - @as(f32, @floatFromInt(dot)) * (query_scale * qs[neighbor]);
+                        const dot_f = @as(f32, @floatFromInt(dot)) * (query_scale * qs[neighbor]);
+                        const dist = if (is_l2) @max(0.0, query_norm_sq + vn[neighbor] - 2.0 * dot_f) else 1.0 - dot_f;
                         if (dist < entry_dist) {
                             entry_dist = dist;
                             entry = neighbor;
@@ -4956,7 +5359,8 @@ pub const VectorDB = struct {
                     const connections = self.index.getConnections(entry, level);
                     for (connections) |neighbor| {
                         const dot = VectorOps.dotI8WithBias(query_q8, query_bias, qv[neighbor * cdim ..][0..cdim]);
-                        const dist = 1.0 - @as(f32, @floatFromInt(dot)) * (query_scale * qs[neighbor]);
+                        const dot_f = @as(f32, @floatFromInt(dot)) * (query_scale * qs[neighbor]);
+                        const dist = if (is_l2) @max(0.0, query_norm_sq + vn[neighbor] - 2.0 * dot_f) else 1.0 - dot_f;
                         if (dist < entry_dist) {
                             entry_dist = dist;
                             entry = neighbor;
@@ -4968,21 +5372,21 @@ pub const VectorDB = struct {
         }
 
         const ef = @max(self.search_ef, k);
-        const use_fastscan = self.fastscan_index.isReady() and self.fastscan_index.node_count == self.base_count and self.fastscan_index.m <= 512;
+        const use_fastscan = self.fastscan_index.isReady() and self.fastscan_index.node_count == self.base_count and self.fastscan_index.m <= 2048;
         const use_flat = self.index.flat0_edges.len > 0 and
             self.index.flat0_stride == self.index.m * 2 and
             self.index.flat0_lens.len == self.index.nodeCount();
 
         const all_items = if (use_fastscan) blk: {
-            var lut_lo_stack: [4096]u8 align(64) = undefined;
-            var lut_hi_stack: [4096]u8 align(64) = undefined;
-            const lut = self.fastscan_index.buildQueryLUT(normalized_query, &lut_lo_stack, &lut_hi_stack);
+            var lut_lo_stack: [16384]u8 align(64) = undefined;
+            var lut_hi_stack: [16384]u8 align(64) = undefined;
+            const lut = self.fastscan_index.buildQueryLUT(prepared_query, &lut_lo_stack, &lut_hi_stack);
             break :blk try self.index.searchLayer0FastScan(&self.fastscan_index, &lut, entry, ef, k);
         } else if (use_flat)
-            try self.index.searchLayer0FlatI8(query_q8, query_scale, query_bias, qv, qs, cdim, entry, ef)
+            try self.index.searchLayer0FlatI8(query_q8, query_scale, query_bias, query_norm_sq, qv, qs, vn, cdim, entry, ef)
         else
-            try self.index.searchLayerI8(query_q8, query_scale, query_bias, qv, qs, cdim, entry, ef, 0);
-        if (all_items.len == 0) return self.searchHnsw(normalized_query, k);
+            try self.index.searchLayerI8(query_q8, query_scale, query_bias, query_norm_sq, qv, qs, vn, cdim, entry, ef, 0);
+        if (all_items.len == 0) return self.searchHnsw(prepared_query, k);
 
         // Two-stage rerank for FastScan:
         // Stage 1: score up to 256 PQ4 survivors with AVX-512 VNNI scaled i8 (4x less memory traffic than f32)
@@ -5004,7 +5408,8 @@ pub const VectorDB = struct {
                     @prefetch(qv.ptr + s1_slice[i + s1_pf].idx * cdim, .{ .rw = .read, .locality = 0, .cache = .data });
                 }
                 const dot_i32 = VectorOps.dotI8WithBias(query_q8, query_bias, qv[it.idx * cdim ..][0..cdim]);
-                const d_i8 = 1.0 - @as(f32, @floatFromInt(dot_i32)) * (query_scale * qs[it.idx]);
+                const dot_f = @as(f32, @floatFromInt(dot_i32)) * (query_scale * qs[it.idx]);
+                const d_i8 = if (is_l2) @max(0.0, query_norm_sq + vn[it.idx] - 2.0 * dot_f) else 1.0 - dot_f;
 
                 if (s2_len < stage2_k) {
                     stage2_buf[s2_len] = .{ .idx = it.idx, .distance = d_i8 };
@@ -5058,10 +5463,10 @@ pub const VectorDB = struct {
                 const next_vec = self.storage.getVector(items[i + rerank_pf].idx);
                 @prefetch(next_vec.ptr, .{ .rw = .read, .locality = 0, .cache = .data });
             }
-            const dist = if (comptime StorageScalar == i8)
+            const dist = if ((comptime StorageScalar == i8) and !is_l2)
                 1.0 - @as(f32, @floatFromInt(VectorOps.dotI8(query_q8[0..dim], self.storage.getVector(item.idx)))) * (query_scale * INT8_INV_SCALE)
             else
-                self.distanceToStored(normalized_query, query_q8[0..dim], item.idx);
+                self.distanceToStored(prepared_query, query_q8[0..dim], item.idx);
 
             if (heap_len < heap_k) {
                 heap[heap_len] = .{ .idx = item.idx, .distance = dist, .vector = self.resultVectorSlice(item.idx) };
@@ -5110,7 +5515,7 @@ pub const VectorDB = struct {
     /// Uses `@ctz` bit-stepping + 4-ahead prefetching for 100% exact recall at low selectivity.
     fn searchExactBitset(
         self: *VectorDB,
-        normalized_query: []const f32,
+        prepared_query: []const f32,
         k: usize,
         allowed_bits: []const u64,
         range_start: usize,
@@ -5121,17 +5526,17 @@ pub const VectorDB = struct {
         }
 
         const dim = self.storage.dimension;
-        var query_q8_stack: [2048]i8 = undefined;
+        var query_q8_stack: [4096]i8 = undefined;
         var query_q8_heap: []i8 = &[_]i8{};
         defer if (query_q8_heap.len > 0) self.allocator.free(query_q8_heap);
-        const query_q8: []const i8 = if (comptime StorageScalar == i8) blk: {
+        const query_q8: []const i8 = if ((comptime StorageScalar == i8) and self.metric == .cosine) blk: {
             const buf = if (dim <= query_q8_stack.len)
                 query_q8_stack[0..dim]
             else heap: {
                 query_q8_heap = try self.allocator.alloc(i8, dim);
                 break :heap query_q8_heap;
             };
-            VectorOps.quantizeBatch(normalized_query, buf);
+            VectorOps.quantizeBatch(prepared_query, buf);
             break :blk buf;
         } else &[_]i8{};
 
@@ -5185,7 +5590,7 @@ pub const VectorDB = struct {
                         const nv = self.storage.getVector(batch[bi + pf]);
                         @prefetch(nv.ptr, .{ .rw = .read, .locality = 0, .cache = .data });
                     }
-                    const dist = self.distanceToStored(normalized_query, query_q8, idx);
+                    const dist = self.distanceToStored(prepared_query, query_q8, idx);
                     if (heap_len < k) {
                         heap[heap_len] = .{ .idx = idx, .distance = dist, .vector = self.resultVectorSlice(idx) };
                         var pos = heap_len;
@@ -5235,7 +5640,7 @@ pub const VectorDB = struct {
     /// `allowed_bits`-matching live candidates, followed by Stage-1 int8 and Stage-2 exact rerank.
     fn searchGraphQuantizedFiltered(
         self: *VectorDB,
-        normalized_query: []const f32,
+        prepared_query: []const f32,
         k: usize,
         allowed_bits: []const u64,
         base_matches: usize,
@@ -5244,16 +5649,20 @@ pub const VectorDB = struct {
         const cdim = if (self.code_dim > 0) self.code_dim else dim;
         const qv = self.quantized_vectors;
         const qs = self.quantized_scales;
+        const vn = self.vector_norms_sq;
+        const is_l2 = self.metric == .l2;
+        if (is_l2 and vn.len < self.base_count) return self.searchHnswFiltered(prepared_query, k, allowed_bits, base_matches);
 
-        var query_q8_stack: [2048]i8 = undefined;
+        var query_q8_stack: [4096]i8 = undefined;
         const query_q8 = if (cdim <= query_q8_stack.len)
             query_q8_stack[0..cdim]
         else
             try self.allocator.alloc(i8, cdim);
         defer if (cdim > query_q8_stack.len) self.allocator.free(query_q8);
-        const query_scale = VectorOps.quantizeBatchScaled(normalized_query, query_q8[0..dim]);
+        const query_scale = VectorOps.quantizeBatchScaled(prepared_query, query_q8[0..dim]);
         @memset(query_q8[dim..], 0);
         const query_bias: i32 = VectorOps.sumI8(query_q8) << 7;
+        const query_norm_sq: f32 = if (is_l2) VectorOps.dotFast(prepared_query, prepared_query) else 0.0;
 
         self.index.build_rwlock.lockShared();
         defer self.index.build_rwlock.unlockShared();
@@ -5261,7 +5670,8 @@ pub const VectorDB = struct {
         var entry = self.index.entry_point.?;
         var entry_dist: f32 = blk: {
             const dot = VectorOps.dotI8WithBias(query_q8, query_bias, qv[entry * cdim ..][0..cdim]);
-            break :blk 1.0 - @as(f32, @floatFromInt(dot)) * (query_scale * qs[entry]);
+            const dot_f = @as(f32, @floatFromInt(dot)) * (query_scale * qs[entry]);
+            break :blk if (is_l2) @max(0.0, query_norm_sq + vn[entry] - 2.0 * dot_f) else 1.0 - dot_f;
         };
         var level: usize = self.index.nodeLevel(entry);
         while (level > 0) : (level -= 1) {
@@ -5273,7 +5683,8 @@ pub const VectorDB = struct {
                     for (connections) |nb32| {
                         const neighbor: usize = nb32;
                         const dot = VectorOps.dotI8WithBias(query_q8, query_bias, qv[neighbor * cdim ..][0..cdim]);
-                        const dist = 1.0 - @as(f32, @floatFromInt(dot)) * (query_scale * qs[neighbor]);
+                        const dot_f = @as(f32, @floatFromInt(dot)) * (query_scale * qs[neighbor]);
+                        const dist = if (is_l2) @max(0.0, query_norm_sq + vn[neighbor] - 2.0 * dot_f) else 1.0 - dot_f;
                         if (dist < entry_dist) {
                             entry_dist = dist;
                             entry = neighbor;
@@ -5284,7 +5695,8 @@ pub const VectorDB = struct {
                     const connections = self.index.getConnections(entry, level);
                     for (connections) |neighbor| {
                         const dot = VectorOps.dotI8WithBias(query_q8, query_bias, qv[neighbor * cdim ..][0..cdim]);
-                        const dist = 1.0 - @as(f32, @floatFromInt(dot)) * (query_scale * qs[neighbor]);
+                        const dot_f = @as(f32, @floatFromInt(dot)) * (query_scale * qs[neighbor]);
+                        const dist = if (is_l2) @max(0.0, query_norm_sq + vn[neighbor] - 2.0 * dot_f) else 1.0 - dot_f;
                         if (dist < entry_dist) {
                             entry_dist = dist;
                             entry = neighbor;
@@ -5301,20 +5713,20 @@ pub const VectorDB = struct {
             1.0;
 
         const ef = @max(self.search_ef, k);
-        const use_fastscan = self.fastscan_index.isReady() and self.fastscan_index.node_count == self.base_count and self.fastscan_index.m <= 512;
+        const use_fastscan = self.fastscan_index.isReady() and self.fastscan_index.node_count == self.base_count and self.fastscan_index.m <= 2048;
 
         const all_items = if (use_fastscan) blk: {
-            var lut_lo_stack: [4096]u8 align(64) = undefined;
-            var lut_hi_stack: [4096]u8 align(64) = undefined;
-            const lut = self.fastscan_index.buildQueryLUT(normalized_query, &lut_lo_stack, &lut_hi_stack);
+            var lut_lo_stack: [16384]u8 align(64) = undefined;
+            var lut_hi_stack: [16384]u8 align(64) = undefined;
+            const lut = self.fastscan_index.buildQueryLUT(prepared_query, &lut_lo_stack, &lut_hi_stack);
             break :blk try self.index.searchLayer0FastScanFiltered(&self.fastscan_index, &lut, entry, ef, k, allowed_bits, selectivity);
         } else blk: {
             // Non-FastScan fallback: widen ef and filter collected items
             const wide_ef = @min(@max(ef * 4, k * 8), 1024);
             const raw_items = if (self.index.flat0_edges.len > 0 and self.index.flat0_stride == self.index.m * 2 and self.index.flat0_lens.len == self.index.nodeCount())
-                try self.index.searchLayer0FlatI8(query_q8, query_scale, query_bias, qv, qs, cdim, entry, wide_ef)
+                try self.index.searchLayer0FlatI8(query_q8, query_scale, query_bias, query_norm_sq, qv, qs, vn, cdim, entry, wide_ef)
             else
-                try self.index.searchLayerI8(query_q8, query_scale, query_bias, qv, qs, cdim, entry, wide_ef, 0);
+                try self.index.searchLayerI8(query_q8, query_scale, query_bias, query_norm_sq, qv, qs, vn, cdim, entry, wide_ef, 0);
             // Compact in-place inside ctx.w to only matching live items
             var out_n: usize = 0;
             for (raw_items) |it| {
@@ -5329,7 +5741,7 @@ pub const VectorDB = struct {
         // If graph traversal found fewer than target live matches and exact scan is bounded, fall back cleanly.
         const wanted = @min(k, base_matches);
         if (all_items.len < wanted and base_matches <= 16_384) {
-            return self.searchExactBitset(normalized_query, k, allowed_bits, 0, self.base_count);
+            return self.searchExactBitset(prepared_query, k, allowed_bits, 0, self.base_count);
         }
         if (all_items.len == 0) {
             return try self.allocator.alloc(SearchResult, 0);
@@ -5353,7 +5765,8 @@ pub const VectorDB = struct {
                     @prefetch(qv.ptr + s1_slice[i + s1_pf].idx * cdim, .{ .rw = .read, .locality = 0, .cache = .data });
                 }
                 const dot_i32 = VectorOps.dotI8WithBias(query_q8, query_bias, qv[it.idx * cdim ..][0..cdim]);
-                const d_i8 = 1.0 - @as(f32, @floatFromInt(dot_i32)) * (query_scale * qs[it.idx]);
+                const dot_f = @as(f32, @floatFromInt(dot_i32)) * (query_scale * qs[it.idx]);
+                const d_i8 = if (is_l2) @max(0.0, query_norm_sq + vn[it.idx] - 2.0 * dot_f) else 1.0 - dot_f;
 
                 if (s2_len < stage2_k) {
                     stage2_buf[s2_len] = .{ .idx = it.idx, .distance = d_i8 };
@@ -5408,10 +5821,10 @@ pub const VectorDB = struct {
                 const next_vec = self.storage.getVector(items[i + rerank_pf].idx);
                 @prefetch(next_vec.ptr, .{ .rw = .read, .locality = 0, .cache = .data });
             }
-            const dist = if (comptime StorageScalar == i8)
+            const dist = if ((comptime StorageScalar == i8) and !is_l2)
                 1.0 - @as(f32, @floatFromInt(VectorOps.dotI8(query_q8[0..dim], self.storage.getVector(item.idx)))) * (query_scale * INT8_INV_SCALE)
             else
-                self.distanceToStored(normalized_query, query_q8[0..dim], item.idx);
+                self.distanceToStored(prepared_query, query_q8[0..dim], item.idx);
 
             if (heap_len < heap_k) {
                 heap[heap_len] = .{ .idx = item.idx, .distance = dist, .vector = self.resultVectorSlice(item.idx) };
@@ -5478,79 +5891,8 @@ pub const VectorDB = struct {
     }
 
     /// Exact SIMD scan over live delta slots `[self.base_count, self.storage.count)` (unfiltered).
-    fn scanDeltaLive(self: *VectorDB, normalized_query: []const f32, k: usize) ![]SearchResult {
-        const start = self.base_count;
-        const end = self.storage.count;
-        if (k == 0 or start >= end) return try self.allocator.alloc(SearchResult, 0);
-
-        const dim = self.storage.dimension;
-        var query_q8_stack: [2048]i8 = undefined;
-        var query_q8_heap: []i8 = &[_]i8{};
-        defer if (query_q8_heap.len > 0) self.allocator.free(query_q8_heap);
-        const query_q8: []const i8 = if (comptime StorageScalar == i8) blk: {
-            const buf = if (dim <= query_q8_stack.len)
-                query_q8_stack[0..dim]
-            else heap: {
-                query_q8_heap = try self.allocator.alloc(i8, dim);
-                break :heap query_q8_heap;
-            };
-            VectorOps.quantizeBatch(normalized_query, buf);
-            break :blk buf;
-        } else &[_]i8{};
-
-        var heap_buf: [64]SearchResult = undefined;
-        const heap = if (k <= 64) heap_buf[0..k] else try self.allocator.alloc(SearchResult, k);
-        defer if (k > 64) self.allocator.free(heap);
-        var heap_len: usize = 0;
-
-        var idx = start;
-        while (idx < end) : (idx += 1) {
-            if (self.isTombstoned(idx)) continue;
-            if (idx + 4 < end) {
-                const nv = self.storage.getVector(idx + 4);
-                @prefetch(nv.ptr, .{ .rw = .read, .locality = 0, .cache = .data });
-            }
-            const dist = self.distanceToStored(normalized_query, query_q8, idx);
-            if (heap_len < k) {
-                heap[heap_len] = .{ .idx = idx, .distance = dist, .vector = self.resultVectorSlice(idx) };
-                var pos = heap_len;
-                while (pos > 0) {
-                    const parent = (pos - 1) / 2;
-                    if (heap[pos].distance > heap[parent].distance) {
-                        const tmp = heap[pos];
-                        heap[pos] = heap[parent];
-                        heap[parent] = tmp;
-                        pos = parent;
-                    } else break;
-                }
-                heap_len += 1;
-            } else if (dist < heap[0].distance) {
-                heap[0] = .{ .idx = idx, .distance = dist, .vector = self.resultVectorSlice(idx) };
-                var pos: usize = 0;
-                while (true) {
-                    const left = 2 * pos + 1;
-                    const right = 2 * pos + 2;
-                    var largest = pos;
-                    if (left < heap_len and heap[left].distance > heap[largest].distance) largest = left;
-                    if (right < heap_len and heap[right].distance > heap[largest].distance) largest = right;
-                    if (largest == pos) break;
-                    const tmp = heap[pos];
-                    heap[pos] = heap[largest];
-                    heap[largest] = tmp;
-                    pos = largest;
-                }
-            }
-        }
-
-        std.sort.heap(SearchResult, heap[0..heap_len], {}, struct {
-            fn lessThan(_: void, a: SearchResult, b: SearchResult) bool {
-                return a.distance < b.distance;
-            }
-        }.lessThan);
-
-        const out = try self.allocator.alloc(SearchResult, heap_len);
-        @memcpy(out, heap[0..heap_len]);
-        return out;
+    fn scanDeltaLive(self: *VectorDB, prepared_query: []const f32, k: usize) ![]SearchResult {
+        return self.scanRangeLive(prepared_query, k, self.base_count, self.storage.count);
     }
 
     fn fillLiveMask(self: *const VectorDB, out_live: []u64, total_slots: usize) void {
@@ -5585,7 +5927,7 @@ pub const VectorDB = struct {
 
     fn searchHnswFiltered(
         self: *VectorDB,
-        normalized_query: []const f32,
+        prepared_query: []const f32,
         k: usize,
         allowed_bits: []const u64,
         base_matches: usize,
@@ -5594,17 +5936,18 @@ pub const VectorDB = struct {
             return try self.allocator.alloc(SearchResult, 0);
         }
 
-        var query_q8_stack: [2048]i8 = undefined;
+        const use_storage_i8 = (comptime StorageScalar == i8) and self.metric == .cosine;
+        var query_q8_stack: [4096]i8 = undefined;
         var query_q8_heap: []i8 = &[_]i8{};
         defer if (query_q8_heap.len > 0) self.allocator.free(query_q8_heap);
-        const query_q8: []const i8 = if (comptime StorageScalar == i8) blk: {
-            const buf = if (normalized_query.len <= query_q8_stack.len) stack: {
-                break :stack query_q8_stack[0..normalized_query.len];
+        const query_q8: []const i8 = if (use_storage_i8) blk: {
+            const buf = if (prepared_query.len <= query_q8_stack.len) stack: {
+                break :stack query_q8_stack[0..prepared_query.len];
             } else heap: {
-                query_q8_heap = try self.allocator.alloc(i8, normalized_query.len);
+                query_q8_heap = try self.allocator.alloc(i8, prepared_query.len);
                 break :heap query_q8_heap;
             };
-            VectorOps.quantizeBatch(normalized_query, buf);
+            VectorOps.quantizeBatch(prepared_query, buf);
             break :blk buf;
         } else &[_]i8{};
 
@@ -5618,10 +5961,10 @@ pub const VectorDB = struct {
 
         self.index.build_rwlock.lockShared();
         defer self.index.build_rwlock.unlockShared();
-        const items = if (comptime StorageScalar == i8)
+        const items = if (use_storage_i8)
             try self.index.searchLayerStorageI8(query_q8, self.index.entry_point.?, ef, 0, &self.storage)
         else
-            try self.index.searchLayer(normalized_query, self.index.entry_point.?, ef, 0, &self.storage);
+            try self.index.searchLayer(prepared_query, self.index.entry_point.?, ef, 0, &self.storage);
 
         var out_list = std.ArrayList(SearchResult).init(self.allocator);
         errdefer out_list.deinit();
@@ -5638,27 +5981,27 @@ pub const VectorDB = struct {
 
         if (out_list.items.len < @min(k, base_matches) and base_matches <= 16_384) {
             out_list.deinit();
-            return self.searchExactBitset(normalized_query, k, allowed_bits, 0, self.base_count);
+            return self.searchExactBitset(prepared_query, k, allowed_bits, 0, self.base_count);
         }
         return out_list.toOwnedSlice();
     }
 
     /// Exact SIMD scan over live (non-tombstoned) slots in `[range_start, range_end)`.
-    fn scanRangeLive(self: *VectorDB, normalized_query: []const f32, k: usize, range_start: usize, range_end: usize) ![]SearchResult {
+    fn scanRangeLive(self: *VectorDB, prepared_query: []const f32, k: usize, range_start: usize, range_end: usize) ![]SearchResult {
         if (k == 0 or range_start >= range_end) return try self.allocator.alloc(SearchResult, 0);
 
         const dim = self.storage.dimension;
-        var query_q8_stack: [2048]i8 = undefined;
+        var query_q8_stack: [4096]i8 = undefined;
         var query_q8_heap: []i8 = &[_]i8{};
         defer if (query_q8_heap.len > 0) self.allocator.free(query_q8_heap);
-        const query_q8: []const i8 = if (comptime StorageScalar == i8) blk: {
+        const query_q8: []const i8 = if ((comptime StorageScalar == i8) and self.metric == .cosine) blk: {
             const buf = if (dim <= query_q8_stack.len)
                 query_q8_stack[0..dim]
             else heap: {
                 query_q8_heap = try self.allocator.alloc(i8, dim);
                 break :heap query_q8_heap;
             };
-            VectorOps.quantizeBatch(normalized_query, buf);
+            VectorOps.quantizeBatch(prepared_query, buf);
             break :blk buf;
         } else &[_]i8{};
 
@@ -5674,7 +6017,7 @@ pub const VectorDB = struct {
                 const nv = self.storage.getVector(idx + 4);
                 @prefetch(nv.ptr, .{ .rw = .read, .locality = 0, .cache = .data });
             }
-            const dist = self.distanceToStored(normalized_query, query_q8, idx);
+            const dist = self.distanceToStored(prepared_query, query_q8, idx);
             if (heap_len < k) {
                 heap[heap_len] = .{ .idx = idx, .distance = dist, .vector = self.resultVectorSlice(idx) };
                 var pos = heap_len;
@@ -6089,7 +6432,7 @@ pub const VectorDB = struct {
             // Use int8-accelerated graph search (~10x cheaper per distance than f32)
             const cdim = if (self.code_dim > 0) self.code_dim else self.storage.dimension;
             const q_bias: i32 = VectorOps.sumI8(query_q8) << 7;
-            const items = try self.index.searchLayerI8(query_q8, INT8_INV_SCALE, q_bias, self.quantized_vectors, self.quantized_scales, cdim, self.index.entry_point.?, hnsw_assist_ef, 0);
+            const items = try self.index.searchLayerI8(query_q8, INT8_INV_SCALE, q_bias, 0.0, self.quantized_vectors, self.quantized_scales, self.vector_norms_sq, cdim, self.index.entry_point.?, hnsw_assist_ef, 0);
             hnsw_assist_ids = try self.allocator.alloc(usize, items.len);
             for (items, 0..) |item, idx| hnsw_assist_ids[idx] = item.idx;
         }
@@ -6239,16 +6582,21 @@ pub const VectorDB = struct {
             return try self.allocator.alloc(SearchResult, 0);
         }
 
-        // Use on-stack buffer for normalized query to avoid heap allocation
-        var normalized_buffer: [2048]f32 = undefined;
-        const normalized_query = if (query.len <= normalized_buffer.len)
-            normalized_buffer[0..query.len]
-        else
-            try self.allocator.alloc(f32, query.len);
-        defer if (query.len > normalized_buffer.len) self.allocator.free(normalized_query);
-
-        @memcpy(normalized_query, query);
-        VectorOps.normalize(normalized_query);
+        // For cosine, normalize query into stack buffer; for L2, use raw query directly (zero copy).
+        var normalized_buffer: [4096]f32 = undefined;
+        var normalized_heap: []f32 = &[_]f32{};
+        defer if (normalized_heap.len > 0) self.allocator.free(normalized_heap);
+        const prepared_query: []const f32 = if (self.metric == .cosine) blk: {
+            const buf = if (query.len <= normalized_buffer.len)
+                normalized_buffer[0..query.len]
+            else heap: {
+                normalized_heap = try self.allocator.alloc(f32, query.len);
+                break :heap normalized_heap;
+            };
+            @memcpy(buf, query);
+            VectorOps.normalize(buf);
+            break :blk buf;
+        } else query;
 
         const total_n = self.storage.count;
         const base_n = self.base_count;
@@ -6256,15 +6604,15 @@ pub const VectorDB = struct {
         // Zero-overhead unfiltered fast path (no tombstones, no incremental delta tail).
         if (self.tombstone_count == 0 and base_n == total_n) {
             const results = if (total_n <= BRUTE_FORCE_THRESHOLD or self.index.entry_point == null)
-                try self.searchBruteForce(normalized_query, k)
+                try self.searchBruteForce(prepared_query, k)
             else if (self.turbo_enabled and total_n >= self.ivf_min_vectors) blk: {
                 if (self.quantized_vectors.len > 0)
-                    break :blk try self.searchGraphQuantized(normalized_query, k);
-                if (self.read_only)
-                    break :blk try self.searchHnsw(normalized_query, k);
-                break :blk try self.searchTurbo(normalized_query, k);
+                    break :blk try self.searchGraphQuantized(prepared_query, k);
+                if (self.read_only or self.metric == .l2)
+                    break :blk try self.searchHnsw(prepared_query, k);
+                break :blk try self.searchTurbo(prepared_query, k);
             } else
-                try self.searchHnsw(normalized_query, k);
+                try self.searchHnsw(prepared_query, k);
 
             self.translateExternalIds(results);
             return results;
@@ -6272,7 +6620,7 @@ pub const VectorDB = struct {
 
         // Small DB or no built graph: exact scan over all live slots.
         if (total_n <= BRUTE_FORCE_THRESHOLD or self.index.entry_point == null or base_n == 0) {
-            const results = try self.scanRangeLive(normalized_query, k, 0, total_n);
+            const results = try self.scanRangeLive(prepared_query, k, 0, total_n);
             self.translateExternalIds(results);
             return results;
         }
@@ -6284,9 +6632,9 @@ pub const VectorDB = struct {
         if (self.tombstone_count == 0) {
             // Base [0, base_n) has zero tombstones — run full-speed base search directly!
             base_res = if (self.turbo_enabled and base_n >= self.ivf_min_vectors and self.quantized_vectors.len >= base_n * @max(self.code_dim, self.storage.dimension))
-                try self.searchGraphQuantized(normalized_query, k)
+                try self.searchGraphQuantized(prepared_query, k)
             else
-                try self.searchHnsw(normalized_query, k);
+                try self.searchHnsw(prepared_query, k);
         } else {
             const n_words = filter.wordsForSlots(base_n);
             var stack_bits: [4096]u64 = undefined;
@@ -6304,17 +6652,17 @@ pub const VectorDB = struct {
             if (base_live == 0) {
                 base_res = try self.allocator.alloc(SearchResult, 0);
             } else if (base_live <= EXACT_SCAN_MAX_MATCHES or (base_live * 100 <= base_n * 3 and base_live <= 12_000)) {
-                base_res = try self.searchExactBitset(normalized_query, k, live_bits, 0, base_n);
+                base_res = try self.searchExactBitset(prepared_query, k, live_bits, 0, base_n);
             } else if (self.turbo_enabled and base_n >= self.ivf_min_vectors and self.quantized_vectors.len >= base_n * @max(self.code_dim, self.storage.dimension)) {
-                base_res = try self.searchGraphQuantizedFiltered(normalized_query, k, live_bits, base_live);
+                base_res = try self.searchGraphQuantizedFiltered(prepared_query, k, live_bits, base_live);
             } else {
-                base_res = try self.searchHnswFiltered(normalized_query, k, live_bits, base_live);
+                base_res = try self.searchHnswFiltered(prepared_query, k, live_bits, base_live);
             }
         }
         errdefer self.allocator.free(base_res);
 
         const results = if (has_delta) blk: {
-            const delta_res = try self.scanRangeLive(normalized_query, k, base_n, total_n);
+            const delta_res = try self.scanRangeLive(prepared_query, k, base_n, total_n);
             break :blk try self.mergeTopK(base_res, delta_res, k);
         } else base_res;
 
@@ -6342,15 +6690,20 @@ pub const VectorDB = struct {
             if (aids.len == 0) return try self.allocator.alloc(SearchResult, 0);
         }
 
-        var normalized_buffer: [2048]f32 = undefined;
-        const normalized_query = if (query.len <= normalized_buffer.len)
-            normalized_buffer[0..query.len]
-        else
-            try self.allocator.alloc(f32, query.len);
-        defer if (query.len > normalized_buffer.len) self.allocator.free(normalized_query);
-
-        @memcpy(normalized_query, query);
-        VectorOps.normalize(normalized_query);
+        var normalized_buffer: [4096]f32 = undefined;
+        var normalized_heap: []f32 = &[_]f32{};
+        defer if (normalized_heap.len > 0) self.allocator.free(normalized_heap);
+        const prepared_query: []const f32 = if (self.metric == .cosine) blk: {
+            const buf = if (query.len <= normalized_buffer.len)
+                normalized_buffer[0..query.len]
+            else heap: {
+                normalized_heap = try self.allocator.alloc(f32, query.len);
+                break :heap normalized_heap;
+            };
+            @memcpy(buf, query);
+            VectorOps.normalize(buf);
+            break :blk buf;
+        } else query;
 
         const total_n = self.storage.count;
         const base_n = self.base_count;
@@ -6455,17 +6808,17 @@ pub const VectorDB = struct {
                 (base_matches * 100 <= base_n * 3 and base_matches <= 12_000);
 
             if (use_exact) {
-                base_res = try self.searchExactBitset(normalized_query, k, allowed_bits, 0, base_n);
+                base_res = try self.searchExactBitset(prepared_query, k, allowed_bits, 0, base_n);
             } else if (self.turbo_enabled and base_n >= self.ivf_min_vectors and self.quantized_vectors.len >= base_n * @max(self.code_dim, self.storage.dimension)) {
-                base_res = try self.searchGraphQuantizedFiltered(normalized_query, k, allowed_bits, base_matches);
+                base_res = try self.searchGraphQuantizedFiltered(prepared_query, k, allowed_bits, base_matches);
             } else {
-                base_res = try self.searchHnswFiltered(normalized_query, k, allowed_bits, base_matches);
+                base_res = try self.searchHnswFiltered(prepared_query, k, allowed_bits, base_matches);
             }
         }
         errdefer self.allocator.free(base_res);
 
         const results = if (delta_matches > 0) blk: {
-            const delta_res = try self.searchExactBitset(normalized_query, k, allowed_bits, base_n, total_n);
+            const delta_res = try self.searchExactBitset(prepared_query, k, allowed_bits, base_n, total_n);
             break :blk try self.mergeTopK(base_res, delta_res, k);
         } else base_res;
 
@@ -6767,6 +7120,8 @@ pub const VectorDB = struct {
         const has_int8 = base_count > 0 and self.code_dim > 0 and
             self.quantized_vectors.len >= base_count * self.code_dim and
             self.quantized_scales.len >= base_count;
+        const has_vector_norms_sq = self.metric == .l2 and has_int8 and self.vector_norms_sq.len >= base_count;
+        const has_storage_scales = (comptime StorageScalar == i8) and self.metric == .l2 and count > 0;
         const has_bfs_remap = count > 0 and
             (self.mmap_internal_to_external.len == count or self.internal_to_external.items.len == count);
         const has_hnsw = base_count > 0 and self.index.nodeCount() == base_count;
@@ -6851,6 +7206,12 @@ pub const VectorDB = struct {
         }
         if (has_filter_meta) {
             addSec(&sections, &sec_len, .filter_blob, filter_blob_len);
+        }
+        if (has_vector_norms_sq) {
+            addSec(&sections, &sec_len, .vector_norms_sq, @as(u64, base_count) * @sizeOf(f32));
+        }
+        if (has_storage_scales) {
+            addSec(&sections, &sec_len, .storage_scales, @as(u64, count) * @sizeOf(f32));
         }
 
         const active_sections = sections[0..sec_len];
@@ -7050,6 +7411,16 @@ pub const VectorDB = struct {
                 .filter_blob => {
                     try self.filter_store.writeSerialized(self.allocator, count, &sw);
                 },
+                .vector_norms_sq => {
+                    try sw.writeAll(mem.sliceAsBytes(self.vector_norms_sq[0..base_count]));
+                },
+                .storage_scales => {
+                    if (self.storage.borrowed) {
+                        try sw.writeAll(mem.sliceAsBytes(self.storage.mmap_storage_scales[0..count]));
+                    } else {
+                        try sw.writeAll(mem.sliceAsBytes(self.storage.storage_scales.items[0..count]));
+                    }
+                },
             }
 
             std.debug.assert(sw.written == entry.byte_len);
@@ -7068,6 +7439,8 @@ pub const VectorDB = struct {
             .has_tombstones = has_tombstones,
             .has_delta = has_delta,
             .has_filter_meta = has_filter_meta,
+            .has_vector_norms_sq = has_vector_norms_sq,
+            .has_storage_scales = has_storage_scales,
         };
 
         var hdr = persistence.FileHeader{
@@ -7076,7 +7449,7 @@ pub const VectorDB = struct {
             .header_size = @sizeOf(persistence.FileHeader),
             .flags = @bitCast(flags),
             .storage_scalar = @intFromEnum(currentStorageScalarKind()),
-            .metric = @intFromEnum(persistence.MetricKind.cosine),
+            .metric = @intFromEnum(self.metric),
             .max_level = self.index.max_level,
             .reserved0 = 0,
             .section_count = @intCast(sec_len),
@@ -7155,6 +7528,7 @@ pub const VectorDB = struct {
         const validated = try persistence.validateMappedFile(region, currentStorageScalarKind());
         const hdr = validated.header;
         const flags: persistence.HeaderFlags = @bitCast(hdr.flags);
+        const loaded_metric: Metric = @enumFromInt(hdr.metric);
 
         if (hdr.count > std.math.maxInt(u32)) return error.CorruptFile;
         if (hdr.hnsw_m == 0) return error.CorruptFile;
@@ -7207,6 +7581,7 @@ pub const VectorDB = struct {
 
         // 4. HNSW graph (node levels, flat layer 0, upper-layer CSR; sized to `base_count`)
         var index = HNSWIndex.init(allocator, @intCast(hdr.hnsw_m), @intCast(hdr.hnsw_ef_construction));
+        index.metric = loaded_metric;
         index.is_mmap = true;
         index.max_level = hdr.max_level;
         index.entry_point = if (flags.has_entry_point) @intCast(hdr.entry_point) else null;
@@ -7260,7 +7635,11 @@ pub const VectorDB = struct {
         var fs_idx = FastScanIndex.initEmpty(allocator);
         if (flags.has_fastscan) {
             if (base_count == 0) return error.CorruptFile;
-            if (hdr.fs_rot_dim < 16 or !std.math.isPowerOfTwo(hdr.fs_rot_dim) or hdr.fs_rot_dim < hdr.dimension) {
+            if (hdr.fs_rot_dim < 16 or hdr.fs_rot_dim > 4096 or hdr.fs_rot_dim < hdr.dimension) {
+                return error.CorruptFile;
+            }
+            const fs_bs = FastScanIndex.fwhtBlockSize(@intCast(hdr.fs_rot_dim));
+            if (fs_bs < 16 or (@as(usize, @intCast(hdr.fs_rot_dim)) / fs_bs) > 16) {
                 return error.CorruptFile;
             }
             if (hdr.fs_m != hdr.fs_rot_dim / 2 or (hdr.fs_m % 8) != 0) return error.CorruptFile;
@@ -7333,7 +7712,23 @@ pub const VectorDB = struct {
             fstore = try filter.FilterStore.fromMmap(allocator, fb_bytes, count);
         }
 
-        const storage = VectorStorage.initBorrowed(allocator, dim, count, vectors_data);
+        // 8. Optional L2 squared norms (v2) and sq8 per-vector storage scales (v2)
+        var v_norms_sq: []f32 = &[_]f32{};
+        if (!is_v1 and flags.has_vector_norms_sq and base_count > 0) {
+            const vn_sec = validated.findSection(.vector_norms_sq) orelse return error.CorruptFile;
+            const exp_vn = std.math.mul(u64, base_count_u64, @sizeOf(f32)) catch return error.CorruptFile;
+            if (vn_sec.byte_len != exp_vn) return error.CorruptFile;
+            v_norms_sq = try persistence.mapSlice(f32, region, vn_sec);
+        }
+        var mmap_s_scales: []const f32 = &[_]f32{};
+        if (!is_v1 and flags.has_storage_scales and count > 0) {
+            const ss_sec = validated.findSection(.storage_scales) orelse return error.CorruptFile;
+            const exp_ss = std.math.mul(u64, hdr.count, @sizeOf(f32)) catch return error.CorruptFile;
+            if (ss_sec.byte_len != exp_ss) return error.CorruptFile;
+            mmap_s_scales = try persistence.mapSliceConst(f32, region, ss_sec);
+        }
+
+        const storage = VectorStorage.initBorrowed(allocator, dim, count, vectors_data, loaded_metric == .cosine, mmap_s_scales);
 
         return VectorDB{
             .allocator = allocator,
@@ -7358,6 +7753,8 @@ pub const VectorDB = struct {
             .ivf_postings_is_mmap = false,
             .quantized_vectors = q_vecs,
             .quantized_scales = q_scales,
+            .vector_norms_sq = v_norms_sq,
+            .metric = loaded_metric,
             .code_dim = code_dim,
             .binary_vectors = &[_]u64{},
             .binary_words_per_vec = (dim + 63) / 64,
@@ -8076,8 +8473,8 @@ test "concurrent search after buildIndex + addVector (lazy turbo rebuild race)" 
 
     var db = try VectorDB.init(allocator, dim, .{
         .initial_capacity = n + 8,
-        .index_m = 16,
-        .index_ef_construction = 80,
+        .index_m = 20,
+        .index_ef_construction = 128,
         .enable_turbo = true,
         .ivf_min_vectors = 2048,
     });
@@ -8100,7 +8497,7 @@ test "concurrent search after buildIndex + addVector (lazy turbo rebuild race)" 
 
     try db.addBatch(slices);
     try db.rebuildTurboIndex();
-    db.setSearchEf(96);
+    db.setSearchEf(128);
 
     // Inserting one more vector after buildIndex appends to the incremental delta overlay
     // (no O(N) rebuild; turbo stays clean while delta is scanned concurrently with FastScan).
@@ -8360,7 +8757,7 @@ test "incremental delta overlay: add, delete, update, upsert, compact" {
 
     try db.addBatch(slices);
     try db.rebuildTurboIndex();
-    db.setSearchEf(96);
+    db.setSearchEf(128);
     try std.testing.expect(db.fastscan_index.isReady());
     try std.testing.expectEqual(n_base, db.base_count);
     try std.testing.expectEqual(n_base, db.liveCount());
@@ -8740,6 +9137,248 @@ test "multithreaded stress: concurrent add, update, delete, compact, search, sea
     try std.testing.expectEqual(db.liveCount(), db.storage.count);
 }
 
+test "l2SquaredFast matches scalar across dims" {
+    var rng = std.Random.DefaultPrng.init(0xA1B2C3D4);
+    const dims = [_]usize{ 3, 7, 16, 63, 128, 768, 960, 1536 };
+    const allocator = std.testing.allocator;
+    for (dims) |d| {
+        const a = try allocator.alloc(f32, d);
+        defer allocator.free(a);
+        const b = try allocator.alloc(f32, d);
+        defer allocator.free(b);
+        for (0..d) |i| {
+            a[i] = rng.random().float(f32) * 200.0 - 50.0;
+            b[i] = rng.random().float(f32) * 200.0 - 50.0;
+        }
+        const expected = VectorOps.l2SquaredScalar(a, b);
+        const actual = VectorOps.l2SquaredFast(a, b);
+        try std.testing.expectApproxEqRel(expected, actual, 1e-4);
+    }
+}
+
+test "L2 metric distinguishes vector magnitudes and zero vector" {
+    const allocator = std.testing.allocator;
+    var db = try VectorDB.init(allocator, 8, .{
+        .initial_capacity = 32,
+        .index_m = 8,
+        .index_ef_construction = 32,
+        .metric = .l2,
+        .enable_turbo = false,
+    });
+    defer db.deinit();
+
+    // All collinear along +x, plus origin: cosine cannot distinguish v1/v2/v3, L2 must!
+    const v_zero = [_]f32{ 0, 0, 0, 0, 0, 0, 0, 0 };
+    const v1 = [_]f32{ 1, 0, 0, 0, 0, 0, 0, 0 };
+    const v2 = [_]f32{ 10, 0, 0, 0, 0, 0, 0, 0 };
+    const v3 = [_]f32{ 100, 0, 0, 0, 0, 0, 0, 0 };
+
+    _ = try db.addVector(&v_zero, null);
+    _ = try db.addVector(&v1, null);
+    _ = try db.addVector(&v2, null);
+    _ = try db.addVector(&v3, null);
+
+    // Query near v2 = (9, 0, ...): nearest must be v2 (id=2, d2=1), then v1 (id=1, d2=64), then v_zero (id=0, d2=81)
+    const q = [_]f32{ 9, 0, 0, 0, 0, 0, 0, 0 };
+    const res = try db.search(&q, 4);
+    defer allocator.free(res);
+    try std.testing.expectEqual(@as(usize, 4), res.len);
+    try std.testing.expectEqual(@as(usize, 2), res[0].idx);
+    try std.testing.expectEqual(@as(usize, 1), res[1].idx);
+    try std.testing.expectEqual(@as(usize, 0), res[2].idx);
+    try std.testing.expectEqual(@as(usize, 3), res[3].idx);
+    try std.testing.expectApproxEqAbs(@as(f32, 1.0), res[0].distance, 0.2);
+
+    // Query at origin must return v_zero (id=0, d2=0)
+    const res0 = try db.search(&v_zero, 2);
+    defer allocator.free(res0);
+    try std.testing.expectEqual(@as(usize, 0), res0[0].idx);
+    try std.testing.expectApproxEqAbs(@as(f32, 0.0), res0[0].distance, 0.05);
+}
+
+test "L2 FastScan, incremental updates/deletes, filtered search, and mmap persistence" {
+    const allocator = std.testing.allocator;
+    const dim: usize = 64;
+    const n_base: usize = 700;
+
+    var db = try VectorDB.init(allocator, dim, .{
+        .initial_capacity = n_base + 64,
+        .index_m = 16,
+        .index_ef_construction = 64,
+        .ivf_min_vectors = 256,
+        .enable_turbo = true,
+        .metric = .l2,
+    });
+    defer db.deinit();
+
+    var rng = std.Random.DefaultPrng.init(0x51F7_1280);
+    const flat = try allocator.alloc(f32, n_base * dim);
+    defer allocator.free(flat);
+    const slices = try allocator.alloc([]const f32, n_base);
+    defer allocator.free(slices);
+    const ids = try allocator.alloc(u64, n_base);
+    defer allocator.free(ids);
+
+    var meta_buf = std.ArrayList(u8).init(allocator);
+    defer meta_buf.deinit();
+    try meta_buf.append('[');
+    for (0..n_base) |i| {
+        const base_scale: f32 = 20.0 + @as(f32, @floatFromInt(i % 10)) * 15.0;
+        for (0..dim) |d| {
+            flat[i * dim + d] = base_scale + rng.random().float(f32) * 10.0;
+        }
+        slices[i] = flat[i * dim ..][0..dim];
+        ids[i] = 1000 + @as(u64, i);
+        if (i > 0) try meta_buf.append(',');
+        try std.fmt.format(meta_buf.writer(), "{{\"grp\":{}}}", .{i % 4});
+    }
+    try meta_buf.append(']');
+
+    try db.addBatchWithOptions(slices, ids, meta_buf.items);
+    try db.rebuildTurboIndex();
+    try std.testing.expect(db.fastscan_index.isReady());
+    try std.testing.expectEqual(Metric.l2, db.metric);
+    db.setSearchEf(64);
+
+    // Search for vector 42 -> must find external ID 1042 as top-1 with near-zero L2^2
+    const q42 = slices[42];
+    const r0 = try db.search(q42, 5);
+    defer allocator.free(r0);
+    try std.testing.expectEqual(@as(usize, 1042), r0[0].idx);
+    const tol_zero: f32 = if (comptime StorageScalar == f32) 1e-2 else if (comptime StorageScalar == f16) 2.0 else 50.0;
+    try std.testing.expect(r0[0].distance <= tol_zero);
+
+    // Batch search
+    const q_slices = [_][]const f32{ slices[10], slices[100] };
+    const bres = try db.searchBatch(&q_slices, 3);
+    defer {
+        for (bres) |r| allocator.free(r);
+        allocator.free(bres);
+    }
+    try std.testing.expectEqual(@as(usize, 1010), bres[0][0].idx);
+    try std.testing.expectEqual(@as(usize, 1100), bres[1][0].idx);
+
+    // Incremental add (delta tail), update, delete without rebuilding FastScan
+    const delta_vec = try allocator.alloc(f32, dim);
+    defer allocator.free(delta_vec);
+    @memset(delta_vec, 500.0);
+    const assigned = try db.addVectorWithOptions(9999, delta_vec, null, "{\"grp\":2}");
+    try std.testing.expectEqual(@as(u64, 9999), assigned);
+    try std.testing.expectEqual(n_base, db.base_count);
+
+    const r_delta = try db.search(delta_vec, 3);
+    defer allocator.free(r_delta);
+    try std.testing.expectEqual(@as(usize, 9999), r_delta[0].idx);
+
+    // Filtered L2 search (grp == 2)
+    const r_filt = try db.searchFilteredJson(q42, 5, "{\"grp\":2}", null);
+    defer allocator.free(r_filt);
+    try std.testing.expect(r_filt.len > 0);
+    try std.testing.expectEqual(@as(usize, 1042), r_filt[0].idx); // 42 % 4 == 2
+
+    // Delete 1042 -> must no longer appear
+    try std.testing.expect(try db.deleteVector(1042));
+    const r_del = try db.search(q42, 5);
+    defer allocator.free(r_del);
+    for (r_del) |item| {
+        try std.testing.expect(item.idx != 1042);
+    }
+
+    // Save & zero-copy mmap load (.zector v2 with L2 metric, tombstones, delta, filter metadata)
+    var tmp_dir = std.testing.tmpDir(.{});
+    defer tmp_dir.cleanup();
+    const dir_path = try tmp_dir.dir.realpathAlloc(allocator, ".");
+    defer allocator.free(dir_path);
+    const file_path = try std.fmt.allocPrint(allocator, "{s}/l2_test.zector", .{dir_path});
+    defer allocator.free(file_path);
+
+    try db.save(file_path);
+    var loaded = try VectorDB.load(allocator, file_path);
+    defer loaded.deinit();
+    try loaded.verifyChecksum();
+    try std.testing.expectEqual(Metric.l2, loaded.metric);
+    try std.testing.expectEqual(db.liveCount(), loaded.liveCount());
+
+    const r_loaded_delta = try loaded.search(delta_vec, 3);
+    defer allocator.free(r_loaded_delta);
+    try std.testing.expectEqual(@as(usize, 9999), r_loaded_delta[0].idx);
+
+    const r_loaded_filt = try loaded.searchFilteredJson(delta_vec, 3, "{\"grp\":2}", null);
+    defer allocator.free(r_loaded_filt);
+    try std.testing.expectEqual(@as(usize, 9999), r_loaded_filt[0].idx);
+
+    // Compact and verify L2 still works cleanly
+    try db.compact();
+    try std.testing.expectEqual(@as(usize, 0), db.tombstone_count);
+    const r_post = try db.search(delta_vec, 3);
+    defer allocator.free(r_post);
+    try std.testing.expectEqual(@as(usize, 9999), r_post[0].idx);
+}
+
+test "High-dimensional FastScan (768d, 960d, 1536d) cosine and L2" {
+    const allocator = std.testing.allocator;
+    const cases = [_]struct { dim: usize, metric: Metric }{
+        .{ .dim = 768, .metric = .cosine },
+        .{ .dim = 960, .metric = .l2 },
+        .{ .dim = 1536, .metric = .cosine },
+    };
+
+    var tmp_dir = std.testing.tmpDir(.{});
+    defer tmp_dir.cleanup();
+    const dir_path = try tmp_dir.dir.realpathAlloc(allocator, ".");
+    defer allocator.free(dir_path);
+
+    for (cases, 0..) |tc, ci| {
+        const n: usize = 600;
+        var db = try VectorDB.init(allocator, tc.dim, .{
+            .initial_capacity = n,
+            .index_m = 12,
+            .index_ef_construction = 32,
+            .ivf_min_vectors = 256,
+            .enable_turbo = true,
+            .metric = tc.metric,
+        });
+        defer db.deinit();
+
+        var rng = std.Random.DefaultPrng.init(0x7680 + @as(u64, ci));
+        const flat = try allocator.alloc(f32, n * tc.dim);
+        defer allocator.free(flat);
+        const slices = try allocator.alloc([]const f32, n);
+        defer allocator.free(slices);
+        for (0..n) |i| {
+            for (0..tc.dim) |d| {
+                flat[i * tc.dim + d] = rng.random().float(f32) * 2.0 - 1.0;
+            }
+            slices[i] = flat[i * tc.dim ..][0..tc.dim];
+        }
+
+        try db.addBatch(slices);
+        try db.rebuildTurboIndex();
+        try std.testing.expect(db.fastscan_index.isReady());
+        db.setSearchEf(64);
+
+        const target_idx: usize = 123;
+        const res = try db.search(slices[target_idx], 5);
+        defer allocator.free(res);
+        try std.testing.expect(res.len == 5);
+        try std.testing.expectEqual(target_idx, res[0].idx);
+
+        // Verify .zector v2 mmap roundtrip for high-dim FastScan
+        const path = try std.fmt.allocPrint(allocator, "{s}/highdim_{d}.zector", .{ dir_path, tc.dim });
+        defer allocator.free(path);
+        try db.save(path);
+        var loaded = try VectorDB.load(allocator, path);
+        defer loaded.deinit();
+        try loaded.verifyChecksum();
+        try std.testing.expectEqual(tc.metric, loaded.metric);
+        try std.testing.expect(loaded.fastscan_index.isReady());
+
+        const res2 = try loaded.search(slices[target_idx], 5);
+        defer allocator.free(res2);
+        try std.testing.expectEqual(target_idx, res2[0].idx);
+    }
+}
+
 test {
     _ = fastscan;
     _ = persistence;
@@ -8751,17 +9390,31 @@ test {
 var c_api_gpa = std.heap.GeneralPurposeAllocator(.{}){};
 
 export fn zector_init(dim: u32, max_elements: u32, m: u32, ef_construction: u32) ?*VectorDB {
+    return zector_init_ex(dim, max_elements, m, ef_construction, @intFromEnum(Metric.cosine));
+}
+
+export fn zector_init_ex(dim: u32, max_elements: u32, m: u32, ef_construction: u32, metric_raw: u8) ?*VectorDB {
+    const metric: Metric = switch (metric_raw) {
+        @intFromEnum(Metric.cosine) => .cosine,
+        @intFromEnum(Metric.l2) => .l2,
+        else => return null,
+    };
     const allocator = if (builtin.link_libc) std.heap.c_allocator else c_api_gpa.allocator();
     const db = allocator.create(VectorDB) catch return null;
     db.* = VectorDB.init(allocator, @intCast(dim), .{
         .initial_capacity = @intCast(max_elements),
         .index_m = @intCast(m),
         .index_ef_construction = @intCast(ef_construction),
+        .metric = metric,
     }) catch {
         allocator.destroy(db);
         return null;
     };
     return db;
+}
+
+export fn zector_metric(db: *VectorDB) u8 {
+    return @intFromEnum(db.metric);
 }
 
 export fn zector_free(db: *VectorDB) void {

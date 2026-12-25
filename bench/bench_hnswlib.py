@@ -10,7 +10,7 @@ import numpy as np
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
-from common import add_common_args, parse_efs, prepare, run_sweep, save_results
+from common import add_common_args, dataset_metric, parse_efs, prepare, run_sweep, save_results
 
 
 def main() -> None:
@@ -20,11 +20,13 @@ def main() -> None:
 
     train, test, truth = prepare(args)
     n, dim = train.shape
+    ds_metric = dataset_metric(args.dataset)
+    space = "l2" if ds_metric == "euclidean" else "cosine"
 
-    index = hnswlib.Index(space="cosine", dim=dim)
+    index = hnswlib.Index(space=space, dim=dim)
     index.init_index(max_elements=n, ef_construction=args.ef_construction, M=args.m)
 
-    print(f"Building (threads={args.build_threads})...")
+    print(f"Building (space={space}, threads={args.build_threads})...")
     index.set_num_threads(args.build_threads)
     t0 = time.perf_counter()
     index.add_items(train, np.arange(n, dtype=np.uint64))

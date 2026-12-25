@@ -29,6 +29,12 @@ _lib = ctypes.CDLL(_lib_path)
 _lib.zector_init.argtypes = [ctypes.c_uint32, ctypes.c_uint32, ctypes.c_uint32, ctypes.c_uint32]
 _lib.zector_init.restype = ctypes.c_void_p
 
+_lib.zector_init_ex.argtypes = [ctypes.c_uint32, ctypes.c_uint32, ctypes.c_uint32, ctypes.c_uint32, ctypes.c_uint8]
+_lib.zector_init_ex.restype = ctypes.c_void_p
+
+_lib.zector_metric.argtypes = [ctypes.c_void_p]
+_lib.zector_metric.restype = ctypes.c_uint8
+
 _lib.zector_free.argtypes = [ctypes.c_void_p]
 _lib.zector_free.restype = None
 
@@ -202,11 +208,24 @@ def _prepare_allowed_ids(allowed_ids):
     return arr, addr, int(arr.size), True
 
 
+_METRIC_TO_CODE = {
+    "cosine": 1,
+    "angular": 1,
+    "l2": 2,
+    "euclidean": 2,
+    "l2sq": 2,
+}
+_CODE_TO_METRIC = {1: "cosine", 2: "l2"}
+
+
 class ZectorDB:
     """Ultra-fast vector database backed by Zig HNSW + FastScan engine."""
 
-    def __init__(self, dim, max_elements=100_000, m=32, ef_construction=400):
-        ptr = _lib.zector_init(dim, max_elements, m, ef_construction)
+    def __init__(self, dim, max_elements=100_000, m=32, ef_construction=400, metric="cosine"):
+        metric_key = str(metric).strip().lower()
+        if metric_key not in _METRIC_TO_CODE:
+            raise ValueError(f"Unsupported metric {metric!r}; expected 'cosine' or 'l2'")
+        ptr = _lib.zector_init_ex(dim, max_elements, m, ef_construction, _METRIC_TO_CODE[metric_key])
         if not ptr:
             raise RuntimeError("Failed to initialize ZectorDB")
         self._init_from_ptr(ptr, dim)
@@ -492,6 +511,12 @@ class ZectorDB:
         self._check_open()
         return int(_lib.zector_dimension(self._ptr))
 
+    @property
+    def metric(self):
+        self._check_open()
+        code = int(_lib.zector_metric(self._ptr))
+        return _CODE_TO_METRIC.get(code, "cosine")
+
     def __len__(self):
         return self.count
 
@@ -514,7 +539,7 @@ class ZectorDB:
     def __repr__(self):
         if not getattr(self, "_ptr", None):
             return f"ZectorDB(dim={getattr(self, 'dim', 0)}, closed=True)"
-        return f"ZectorDB(dim={self.dim}, count={self.count})"
+        return f"ZectorDB(dim={self.dim}, count={self.count}, metric={self.metric!r})"
 
 
 if __name__ == "__main__":

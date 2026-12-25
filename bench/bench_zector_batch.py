@@ -14,13 +14,14 @@ import numpy as np
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), ".."))
 
-from common import add_common_args, guard_machine, parse_efs, prepare, save_results
+from common import add_common_args, dataset_metric, guard_machine, parse_efs, prepare, save_results
 
 
 def main() -> None:
     parser = argparse.ArgumentParser(description="Zector multi-core batch throughput")
     add_common_args(parser)
     parser.add_argument("--search-threads", type=int, default=0, help="0 = all cores")
+    parser.add_argument("--metric", default=None, help="Override metric: cosine or l2")
     args = parser.parse_args()
 
     os.environ["ZECTOR_MAX_THREADS"] = str(args.build_threads)
@@ -28,9 +29,11 @@ def main() -> None:
 
     train, test, truth = prepare(args)
     n, dim = train.shape
+    ds_metric = dataset_metric(args.dataset)
+    metric = args.metric or ("l2" if ds_metric == "euclidean" else "cosine")
 
-    db = ZectorDB(dim=dim, max_elements=n + 16, m=args.m, ef_construction=args.ef_construction)
-    print(f"Building (threads={args.build_threads})...")
+    db = ZectorDB(dim=dim, max_elements=n + 16, m=args.m, ef_construction=args.ef_construction, metric=metric)
+    print(f"Building (metric={metric}, threads={args.build_threads})...")
     t0 = time.perf_counter()
     db.add_batch(train)
     db.build_index()

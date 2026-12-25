@@ -40,7 +40,9 @@ pub const HeaderFlags = packed struct(u32) {
     has_tombstones: bool = false,
     has_delta: bool = false,
     has_filter_meta: bool = false,
-    _reserved: u22 = 0,
+    has_vector_norms_sq: bool = false,
+    has_storage_scales: bool = false,
+    _reserved: u20 = 0,
 };
 
 pub const SectionKind = enum(u32) {
@@ -63,6 +65,8 @@ pub const SectionKind = enum(u32) {
     fs_arena = 17,
     tombstones = 18,
     filter_blob = 19,
+    vector_norms_sq = 20,
+    storage_scales = 21,
 };
 
 /// 128-byte fixed-size file header at offset 0.
@@ -248,7 +252,9 @@ pub fn validateMappedFile(
     if (hdr.header_size != @sizeOf(FileHeader)) return error.CorruptFile;
     if (hdr.file_size != region.len) return error.CorruptFile;
     if (hdr.storage_scalar != @intFromEnum(expected_scalar)) return error.StorageModeMismatch;
-    if (hdr.metric != @intFromEnum(MetricKind.cosine)) return error.UnsupportedMetric;
+    if (hdr.metric != @intFromEnum(MetricKind.cosine) and hdr.metric != @intFromEnum(MetricKind.l2)) {
+        return error.UnsupportedMetric;
+    }
     if (hdr.dimension == 0) return error.CorruptFile;
     if (hdr.section_count > MAX_SECTIONS) return error.CorruptFile;
 
