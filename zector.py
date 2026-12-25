@@ -4,6 +4,7 @@ Zero-copy Python binding using ctypes + numpy. No serialization overhead.
 """
 
 import ctypes
+import json
 import numpy as np
 import os
 import sys
@@ -34,8 +35,56 @@ _lib.zector_free.restype = None
 _lib.zector_add.argtypes = [ctypes.c_void_p, ctypes.POINTER(ctypes.c_float)]
 _lib.zector_add.restype = ctypes.c_int64
 
+_lib.zector_add_ex.argtypes = [
+    ctypes.c_void_p,
+    ctypes.POINTER(ctypes.c_float),
+    ctypes.c_bool,
+    ctypes.c_uint64,
+    ctypes.c_char_p,
+    ctypes.c_size_t,
+]
+_lib.zector_add_ex.restype = ctypes.c_int64
+
 _lib.zector_add_batch.argtypes = [ctypes.c_void_p, ctypes.POINTER(ctypes.c_float), ctypes.c_uint32]
 _lib.zector_add_batch.restype = ctypes.c_int32
+
+_lib.zector_add_batch_ex.argtypes = [
+    ctypes.c_void_p,
+    ctypes.POINTER(ctypes.c_float),
+    ctypes.c_uint32,
+    ctypes.POINTER(ctypes.c_uint64),
+    ctypes.c_char_p,
+    ctypes.c_size_t,
+]
+_lib.zector_add_batch_ex.restype = ctypes.c_int32
+
+_lib.zector_upsert.argtypes = [
+    ctypes.c_void_p,
+    ctypes.c_uint64,
+    ctypes.POINTER(ctypes.c_float),
+    ctypes.c_char_p,
+    ctypes.c_size_t,
+]
+_lib.zector_upsert.restype = ctypes.c_int32
+
+_lib.zector_update.argtypes = [
+    ctypes.c_void_p,
+    ctypes.c_uint64,
+    ctypes.POINTER(ctypes.c_float),
+    ctypes.c_char_p,
+    ctypes.c_size_t,
+    ctypes.c_bool,
+]
+_lib.zector_update.restype = ctypes.c_int32
+
+_lib.zector_delete.argtypes = [ctypes.c_void_p, ctypes.c_uint64]
+_lib.zector_delete.restype = ctypes.c_int32
+
+_lib.zector_contains.argtypes = [ctypes.c_void_p, ctypes.c_uint64]
+_lib.zector_contains.restype = ctypes.c_int32
+
+_lib.zector_compact.argtypes = [ctypes.c_void_p]
+_lib.zector_compact.restype = ctypes.c_int32
 
 _lib.zector_build_index.argtypes = [ctypes.c_void_p]
 _lib.zector_build_index.restype = ctypes.c_int32
@@ -55,6 +104,20 @@ _lib.zector_search.argtypes = [
 ]
 _lib.zector_search.restype = ctypes.c_int32
 
+_lib.zector_search_filtered.argtypes = [
+    ctypes.c_void_p,
+    ctypes.c_void_p,
+    ctypes.c_uint32,
+    ctypes.c_char_p,
+    ctypes.c_size_t,
+    ctypes.c_void_p,
+    ctypes.c_size_t,
+    ctypes.c_bool,
+    ctypes.c_void_p,
+    ctypes.c_void_p,
+]
+_lib.zector_search_filtered.restype = ctypes.c_int32
+
 _lib.zector_search_batch.argtypes = [
     ctypes.c_void_p,
     ctypes.POINTER(ctypes.c_float),
@@ -64,6 +127,33 @@ _lib.zector_search_batch.argtypes = [
     ctypes.POINTER(ctypes.c_float),
 ]
 _lib.zector_search_batch.restype = ctypes.c_int32
+
+_lib.zector_search_batch_filtered.argtypes = [
+    ctypes.c_void_p,
+    ctypes.POINTER(ctypes.c_float),
+    ctypes.c_uint32,
+    ctypes.c_uint32,
+    ctypes.c_char_p,
+    ctypes.c_size_t,
+    ctypes.c_void_p,
+    ctypes.c_size_t,
+    ctypes.c_bool,
+    ctypes.POINTER(ctypes.c_uint64),
+    ctypes.POINTER(ctypes.c_float),
+]
+_lib.zector_search_batch_filtered.restype = ctypes.c_int32
+
+_PREDICATE_FN = ctypes.CFUNCTYPE(ctypes.c_bool, ctypes.c_uint64, ctypes.c_void_p)
+_lib.zector_search_callback.argtypes = [
+    ctypes.c_void_p,
+    ctypes.c_void_p,
+    ctypes.c_uint32,
+    _PREDICATE_FN,
+    ctypes.c_void_p,
+    ctypes.c_void_p,
+    ctypes.c_void_p,
+]
+_lib.zector_search_callback.restype = ctypes.c_int32
 
 _lib.zector_count.argtypes = [ctypes.c_void_p]
 _lib.zector_count.restype = ctypes.c_uint64
@@ -85,6 +175,31 @@ def _f32_ptr(arr):
 
 def _u64_ptr(arr):
     return arr.ctypes.data_as(ctypes.POINTER(ctypes.c_uint64))
+
+
+def _encode_json_arg(obj):
+    """Encode a dict/list/str/bytes metadata or filter argument to UTF-8 bytes."""
+    if obj is None:
+        return None, 0
+    if isinstance(obj, (bytes, bytearray)):
+        b = bytes(obj)
+        return (b, len(b)) if b else (None, 0)
+    if isinstance(obj, str):
+        b = obj.encode("utf-8")
+        return (b, len(b)) if b else (None, 0)
+    b = json.dumps(obj, separators=(",", ":")).encode("utf-8")
+    return b, len(b)
+
+
+def _prepare_allowed_ids(allowed_ids):
+    if allowed_ids is None:
+        return None, 0, 0, False
+    if isinstance(allowed_ids, np.ndarray) and allowed_ids.dtype == np.uint64 and allowed_ids.ndim == 1 and allowed_ids.flags.c_contiguous:
+        arr = allowed_ids
+    else:
+        arr = np.ascontiguousarray(list(allowed_ids) if not isinstance(allowed_ids, np.ndarray) else allowed_ids, dtype=np.uint64).ravel()
+    addr = arr.ctypes.data if arr.size > 0 else 0
+    return arr, addr, int(arr.size), True
 
 
 class ZectorDB:
@@ -147,22 +262,39 @@ class ZectorDB:
             tls.out_k = k
         return tls
 
-    def add(self, vector):
-        """Add a single vector. Returns its index."""
+    def add(self, vector, id=None, metadata=None):
+        """Add (or upsert if `id` already exists) a single vector with optional custom ID and metadata dict.
+
+        Returns:
+            int: external ID assigned to the vector.
+        """
         self._check_open()
         vec = np.ascontiguousarray(vector, dtype=np.float32).ravel()
         if vec.shape[0] != self.dim:
             raise ValueError(f"Expected dimension {self.dim}, got {vec.shape[0]}")
-        idx = _lib.zector_add(self._ptr, _f32_ptr(vec))
+        if id is None and metadata is None:
+            idx = _lib.zector_add(self._ptr, _f32_ptr(vec))
+        else:
+            meta_bytes, meta_len = _encode_json_arg(metadata)
+            idx = _lib.zector_add_ex(
+                self._ptr,
+                _f32_ptr(vec),
+                id is not None,
+                int(id) if id is not None else 0,
+                meta_bytes,
+                meta_len,
+            )
         if idx < 0:
             raise RuntimeError("Failed to add vector")
-        return idx
+        return int(idx)
 
-    def add_batch(self, vectors):
+    def add_batch(self, vectors, ids=None, metadata=None):
         """Add multiple vectors at once (much faster than repeated add()).
 
         Args:
             vectors: numpy array of shape (n, dim), dtype float32
+            ids: optional 1-D uint64 sequence of length n
+            metadata: optional list of n dicts (or pre-serialized JSON array bytes/str)
         """
         self._check_open()
         vecs = np.ascontiguousarray(vectors, dtype=np.float32)
@@ -171,12 +303,75 @@ class ZectorDB:
         if vecs.shape[1] != self.dim:
             raise ValueError(f"Expected dimension {self.dim}, got {vecs.shape[1]}")
         n = vecs.shape[0]
-        rc = _lib.zector_add_batch(self._ptr, _f32_ptr(vecs), n)
+        if ids is None and metadata is None:
+            rc = _lib.zector_add_batch(self._ptr, _f32_ptr(vecs), n)
+        else:
+            ids_arr = None
+            ids_ptr = None
+            if ids is not None:
+                ids_arr = np.ascontiguousarray(ids, dtype=np.uint64).ravel()
+                if ids_arr.shape[0] != n:
+                    raise ValueError(f"Expected {n} ids, got {ids_arr.shape[0]}")
+                ids_ptr = _u64_ptr(ids_arr)
+            if metadata is not None and not isinstance(metadata, (str, bytes, bytearray)):
+                if len(metadata) != n:
+                    raise ValueError(f"Expected {n} metadata entries, got {len(metadata)}")
+            meta_bytes, meta_len = _encode_json_arg(metadata)
+            rc = _lib.zector_add_batch_ex(self._ptr, _f32_ptr(vecs), n, ids_ptr, meta_bytes, meta_len)
         if rc < 0:
             raise RuntimeError("Failed to add batch")
 
+    def upsert(self, id, vector, metadata=None):
+        """Insert or replace a vector by external ID (O(1) incremental delta + tombstone)."""
+        self._check_open()
+        vec = np.ascontiguousarray(vector, dtype=np.float32).ravel()
+        if vec.shape[0] != self.dim:
+            raise ValueError(f"Expected dimension {self.dim}, got {vec.shape[0]}")
+        meta_bytes, meta_len = _encode_json_arg(metadata)
+        rc = _lib.zector_upsert(self._ptr, int(id), _f32_ptr(vec), meta_bytes, meta_len)
+        if rc < 0:
+            raise RuntimeError(f"Failed to upsert vector id={id}")
+
+    def update(self, id, vector, metadata=None, preserve_metadata=True):
+        """Update an existing vector by external ID. Raises KeyError if ID is absent."""
+        self._check_open()
+        vec = np.ascontiguousarray(vector, dtype=np.float32).ravel()
+        if vec.shape[0] != self.dim:
+            raise ValueError(f"Expected dimension {self.dim}, got {vec.shape[0]}")
+        meta_bytes, meta_len = _encode_json_arg(metadata)
+        rc = _lib.zector_update(self._ptr, int(id), _f32_ptr(vec), meta_bytes, meta_len, bool(preserve_metadata))
+        if rc == -2:
+            raise KeyError(id)
+        if rc < 0:
+            raise RuntimeError(f"Failed to update vector id={id}")
+
+    def delete(self, id):
+        """Logically delete a vector by external ID in O(1). Returns True if deleted, False if absent."""
+        self._check_open()
+        rc = _lib.zector_delete(self._ptr, int(id))
+        if rc < 0:
+            raise RuntimeError(f"Failed to delete vector id={id}")
+        return rc == 1
+
+    def contains(self, id):
+        """Return True if a live vector with `id` exists in the database."""
+        self._check_open()
+        rc = _lib.zector_contains(self._ptr, int(id))
+        if rc < 0:
+            raise RuntimeError(f"Failed to check contains(id={id})")
+        return rc == 1
+
+    def __contains__(self, id):
+        return self.contains(id)
+
+    def compact(self):
+        """Physically reclaim tombstones and fold incremental delta vectors into a fresh FastScan graph."""
+        self._check_open()
+        if _lib.zector_compact(self._ptr) < 0:
+            raise RuntimeError("Failed to compact index")
+
     def build_index(self):
-        """Rebuild the turbo IVF/PQ index. Call after bulk insertion."""
+        """Rebuild the turbo FastScan + HNSW index (compacting tombstones/delta if present)."""
         self._check_open()
         if _lib.zector_build_index(self._ptr) < 0:
             raise RuntimeError("Failed to build index")
@@ -187,12 +382,19 @@ class ZectorDB:
         _lib.zector_set_search_ef(self._ptr, ef)
 
     def set_turbo_enabled(self, enabled):
-        """Enable or disable the IVF turbo path."""
+        """Enable or disable the FastScan / quantized-graph turbo path."""
         self._check_open()
         _lib.zector_set_turbo_enabled(self._ptr, bool(enabled))
 
-    def search(self, query, k=10):
-        """Find k nearest neighbors.
+    def search(self, query, k=10, filter=None, allowed_ids=None):
+        """Find k nearest neighbors, optionally constrained by metadata `filter` and/or `allowed_ids`.
+
+        Args:
+            query: 1-D float32 vector of shape (dim,)
+            k: number of neighbors to return
+            filter: optional filter dict (or pre-serialized JSON str/bytes), e.g.
+                `{"tenant": "acme", "ts": {">=": 1000}}` or `{"$and": [...], "$or": [...], "$not": {...}}`
+            allowed_ids: optional 1-D sequence/ndarray of allowed external uint64 IDs
 
         Returns:
             (ids, distances) - numpy arrays of shape (found,)
@@ -214,13 +416,31 @@ class ZectorDB:
                 tls.query_addr = query_buf.ctypes.data
             query_buf[:] = q
             q_addr = tls.query_addr
-        found = self._search(self._ptr, q_addr, k, tls.out_ids_addr, tls.out_dists_addr)
+
+        if filter is None and allowed_ids is None:
+            found = self._search(self._ptr, q_addr, k, tls.out_ids_addr, tls.out_dists_addr)
+        else:
+            filter_bytes, filter_len = _encode_json_arg(filter)
+            allow_arr, allow_addr, allow_len, has_allow = _prepare_allowed_ids(allowed_ids)
+            _ = allow_arr  # keep alive across C call
+            found = _lib.zector_search_filtered(
+                self._ptr,
+                q_addr,
+                k,
+                filter_bytes,
+                filter_len,
+                allow_addr,
+                allow_len,
+                has_allow,
+                tls.out_ids_addr,
+                tls.out_dists_addr,
+            )
         if found < 0:
             raise RuntimeError("Search failed")
         return tls.out_ids[:found].copy(), tls.out_dists[:found].copy()
 
-    def batch_search(self, queries, k=10):
-        """Search multiple queries in parallel across all cores.
+    def batch_search(self, queries, k=10, filter=None, allowed_ids=None):
+        """Search multiple queries in parallel across all cores, with optional metadata filter / allowed_ids.
 
         Returns:
             (ids, dists) numpy arrays of shape (n, k). Missing slots are
@@ -235,9 +455,27 @@ class ZectorDB:
         n = qs.shape[0]
         out_ids = np.empty((n, k), dtype=np.uint64)
         out_dists = np.empty((n, k), dtype=np.float32)
-        rc = _lib.zector_search_batch(
-            self._ptr, _f32_ptr(qs), n, k, _u64_ptr(out_ids), _f32_ptr(out_dists)
-        )
+        if filter is None and allowed_ids is None:
+            rc = _lib.zector_search_batch(
+                self._ptr, _f32_ptr(qs), n, k, _u64_ptr(out_ids), _f32_ptr(out_dists)
+            )
+        else:
+            filter_bytes, filter_len = _encode_json_arg(filter)
+            allow_arr, allow_addr, allow_len, has_allow = _prepare_allowed_ids(allowed_ids)
+            _ = allow_arr
+            rc = _lib.zector_search_batch_filtered(
+                self._ptr,
+                _f32_ptr(qs),
+                n,
+                k,
+                filter_bytes,
+                filter_len,
+                allow_addr,
+                allow_len,
+                has_allow,
+                _u64_ptr(out_ids),
+                _f32_ptr(out_dists),
+            )
         if rc < 0:
             raise RuntimeError("Batch search failed")
         return out_ids, out_dists

@@ -110,12 +110,21 @@ from zector import ZectorDB
 import numpy as np
 
 db = ZectorDB(dim=256, max_elements=1_000_000, m=24, ef_construction=200)
-db.add_batch(vectors)          # numpy (n, dim) float32
-db.build_index()               # quantized codes + graph layout optimization
+db.add_batch(vectors, metadata=[{"tenant": "acme", "ts": i} for i in range(len(vectors))])
+db.build_index()               # quantized codes + FastScan graph layout
 db.set_search_ef(128)          # recall/speed knob
 ids, dists = db.search(query, k=10)
 
-db.save("index.zector")        # atomic single-file snapshot
+# Filtered search (exact SIMD at low selectivity, inline-filtered FastScan otherwise)
+ids, dists = db.search(query, k=10, filter={"tenant": "acme", "ts": {">=": 1000}})
+
+# True incremental updates & deletes without rebuilding FastScan
+new_id = db.add(vec, metadata={"tenant": "acme", "ts": 999_999})
+db.update(new_id, updated_vec)
+db.delete(old_id)
+db.compact()                   # optional: reclaim tombstones & fold delta into FastScan
+
+db.save("index.zector")        # atomic single-file snapshot (vectors + graph + metadata)
 db = ZectorDB.load("index.zector")  # instant zero-copy mmap open
 ```
 
@@ -134,8 +143,8 @@ Environment: `ZECTOR_MAX_THREADS=N` caps build threads.
 - [x] Compare single-thread search throughput at 90% and 95% recall@10 on nytimes-256 and glove-100
 - [x] Reduce Zector’s nytimes-256 build time from 99.4 s to 50.4 s
 - [x] Instant zero-copy `mmap` `save()` / `load()` (single-file `.zector` format)
+- [x] Filtered search (metadata tags, numeric ranges, compound predicates, `allowed_ids`) and true incremental updates/deletes
 - [ ] SIFT-128 (euclidean) support and benchmark
-- [ ] Filtered search, incremental updates
 
 Contributions welcome — especially benchmark results from other machines.
 

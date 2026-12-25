@@ -11,7 +11,8 @@ comptime {
 
 pub const MAGIC: [4]u8 = .{ 'Z', 'C', 'T', 'R' };
 pub const FOOTER_MAGIC: [8]u8 = .{ 'Z', 'C', 'T', 'R', 'E', 'N', 'D', '1' };
-pub const FORMAT_VERSION: u32 = 1;
+pub const FORMAT_VERSION_V1: u32 = 1;
+pub const FORMAT_VERSION: u32 = 2;
 pub const SECTION_ALIGN: usize = 64;
 pub const MAX_SECTIONS: usize = 32;
 pub const UPPER_SLOT_NONE: u32 = 0xFFFF_FFFF;
@@ -36,7 +37,10 @@ pub const HeaderFlags = packed struct(u32) {
     is_built: bool = false,
     turbo_enabled: bool = false,
     has_entry_point: bool = false,
-    _reserved: u25 = 0,
+    has_tombstones: bool = false,
+    has_delta: bool = false,
+    has_filter_meta: bool = false,
+    _reserved: u22 = 0,
 };
 
 pub const SectionKind = enum(u32) {
@@ -57,6 +61,8 @@ pub const SectionKind = enum(u32) {
     fs_node_block_offsets = 15,
     fs_node_block_counts = 16,
     fs_arena = 17,
+    tombstones = 18,
+    filter_blob = 19,
 };
 
 /// 128-byte fixed-size file header at offset 0.
@@ -84,11 +90,11 @@ pub const FileHeader = extern struct {
     fs_m: u32,
     fs_bytes_per_block: u32,
     fs_inv_sqrt_rot: f32,
-    reserved1: u32,
+    base_count: u32,
     upper_slot_count: u64,
     upper_edge_count: u64,
     header_checksum: u64,
-    reserved2: u64,
+    next_external_id: u64,
 };
 
 /// 32-byte section directory entry. Every section payload starts at a 64-byte aligned offset.
@@ -238,7 +244,7 @@ pub fn validateMappedFile(
     @memcpy(mem.asBytes(&hdr), region[0..@sizeOf(FileHeader)]);
 
     if (!mem.eql(u8, &hdr.magic, &MAGIC)) return error.InvalidMagic;
-    if (hdr.version != FORMAT_VERSION) return error.UnsupportedFormatVersion;
+    if (hdr.version != FORMAT_VERSION and hdr.version != FORMAT_VERSION_V1) return error.UnsupportedFormatVersion;
     if (hdr.header_size != @sizeOf(FileHeader)) return error.CorruptFile;
     if (hdr.file_size != region.len) return error.CorruptFile;
     if (hdr.storage_scalar != @intFromEnum(expected_scalar)) return error.StorageModeMismatch;
