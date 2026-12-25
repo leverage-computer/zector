@@ -2966,6 +2966,9 @@ pub const VectorDB = struct {
     mmap_region: ?[]align(PAGE_ALIGNMENT) u8,
     mmap_internal_to_external: []const u64,
 
+    // Coordinates concurrent searches (shared) with index mutations and lazy turbo rebuilds (exclusive).
+    rwlock: std.Thread.RwLock = .{},
+
     pub fn init(
         allocator: mem.Allocator,
         dimension: usize,
@@ -3032,6 +3035,7 @@ pub const VectorDB = struct {
             .read_only = false,
             .mmap_region = null,
             .mmap_internal_to_external = &[_]u64{},
+            .rwlock = .{},
         };
     }
 
@@ -3213,7 +3217,13 @@ pub const VectorDB = struct {
         return best_idx;
     }
 
-    fn rebuildTurboIndex(self: *VectorDB) !void {
+    pub fn rebuildTurboIndex(self: *VectorDB) !void {
+        self.rwlock.lock();
+        defer self.rwlock.unlock();
+        try self.rebuildTurboIndexLocked();
+    }
+
+    fn rebuildTurboIndexLocked(self: *VectorDB) !void {
         if (self.read_only) return error.ReadOnlyIndex;
         if (!self.turbo_enabled) {
             self.turbo_dirty = false;
@@ -3268,7 +3278,6 @@ pub const VectorDB = struct {
                 return;
             }
             try self.ensureQuantizedCodes();
-            self.turbo_dirty = false;
             try self.compactGraphLayout();
             try self.index.buildFlatLayer0();
             if (dim <= 2048 and self.index.flat0_edges.len > 0) {
@@ -3293,6 +3302,7 @@ pub const VectorDB = struct {
                     configuredCpuCount(),
                 );
             }
+            self.turbo_dirty = false;
             return;
         }
 
@@ -3494,14 +3504,13 @@ pub const VectorDB = struct {
             cursors[c] += 1;
         }
 
-        self.turbo_dirty = false;
-
         // Build 4-bit PQ for ultra-fast approximate distance filtering
         try self.buildPQ4();
 
         // Reorder graph nodes into BFS traversal order for cache-optimal search
         try self.compactGraphLayout();
         try self.index.buildFlatLayer0();
+        self.turbo_dirty = false;
     }
 
     /// Train PQ codebook using sampled K-means and encode all vectors.
@@ -4107,6 +4116,9 @@ pub const VectorDB = struct {
     }
 
     pub fn addVector(self: *VectorDB, vector: []const f32, metadata: ?std.json.Value) !usize {
+        self.rwlock.lock();
+        defer self.rwlock.unlock();
+
         if (self.read_only) return error.ReadOnlyIndex;
         if (vector.len != self.storage.dimension) return error.InvalidDimension;
 
@@ -4446,7 +4458,6 @@ pub const VectorDB = struct {
     }
 
     fn searchTurbo(self: *VectorDB, normalized_query: []const f32, k: usize) ![]SearchResult {
-        if (self.turbo_dirty) try self.rebuildTurboIndex();
         if (self.ivf_offsets.len == 0 or self.quantized_vectors.len == 0) {
             return self.searchHnsw(normalized_query, k);
         }
@@ -4914,7 +4925,37 @@ pub const VectorDB = struct {
         return out;
     }
 
-    pub fn search(self: *VectorDB, query: []const f32, k: usize) ![]SearchResult {
+    inline fn needsLazyTurboRebuild(self: *const VectorDB) bool {
+        return self.turbo_enabled and
+            self.storage.count > BRUTE_FORCE_THRESHOLD and
+            self.index.entry_point != null and
+            self.storage.count >= self.ivf_min_vectors and
+            self.turbo_dirty and
+            !self.read_only;
+    }
+
+    /// Acquires `self.rwlock` in shared mode, performing a double-checked lazy
+    /// turbo rebuild under an exclusive lock first whenever needed.
+    /// Caller must release the shared lock with `self.rwlock.unlockShared()`.
+    fn lockSharedForSearch(self: *VectorDB) !void {
+        while (true) {
+            self.rwlock.lockShared();
+            if (!self.needsLazyTurboRebuild()) {
+                return;
+            }
+            self.rwlock.unlockShared();
+
+            self.rwlock.lock();
+            defer self.rwlock.unlock();
+            if (self.needsLazyTurboRebuild()) {
+                try self.rebuildTurboIndexLocked();
+            }
+        }
+    }
+
+    /// Execute a single search while the caller holds `self.rwlock` in shared mode
+    /// and has already ensured any required lazy turbo rebuild completed.
+    fn searchLocked(self: *VectorDB, query: []const f32, k: usize) ![]SearchResult {
         if (query.len != self.storage.dimension) return error.InvalidDimension;
         if (k == 0 or self.storage.count == 0) {
             return try self.allocator.alloc(SearchResult, 0);
@@ -4934,7 +4975,6 @@ pub const VectorDB = struct {
         const results = if (self.storage.count <= BRUTE_FORCE_THRESHOLD or self.index.entry_point == null)
             try self.searchBruteForce(normalized_query, k)
         else if (self.turbo_enabled and self.storage.count >= self.ivf_min_vectors) blk: {
-            if (self.turbo_dirty and !self.read_only) try self.rebuildTurboIndex();
             // Quantized-graph search dominates the IVF scan across the
             // recall range on real datasets; IVF remains the fallback when
             // quantized codes are unavailable.
@@ -4960,6 +5000,13 @@ pub const VectorDB = struct {
         return results;
     }
 
+    pub fn search(self: *VectorDB, query: []const f32, k: usize) ![]SearchResult {
+        if (query.len != self.storage.dimension) return error.InvalidDimension;
+        try self.lockSharedForSearch();
+        defer self.rwlock.unlockShared();
+        return self.searchLocked(query, k);
+    }
+
     pub const SearchResult = struct {
         idx: usize,
         distance: f32,
@@ -4968,6 +5015,9 @@ pub const VectorDB = struct {
 
     // Batch operations for efficiency
     pub fn addBatch(self: *VectorDB, vectors: []const []const f32) !void {
+        self.rwlock.lock();
+        defer self.rwlock.unlock();
+
         if (self.read_only) return error.ReadOnlyIndex;
         if (vectors.len == 0) return;
         for (vectors) |vector| {
@@ -5090,13 +5140,16 @@ pub const VectorDB = struct {
 
         // Pre-build turbo index so first query doesn't pay rebuild cost
         if (self.turbo_enabled and self.storage.count >= self.ivf_min_vectors) {
-            try self.rebuildTurboIndex();
+            try self.rebuildTurboIndexLocked();
         } else {
             self.turbo_dirty = true;
         }
     }
 
     pub fn searchBatch(self: *VectorDB, queries: []const []const f32, k: usize) ![][]SearchResult {
+        try self.lockSharedForSearch();
+        defer self.rwlock.unlockShared();
+
         var results = try self.allocator.alloc([]SearchResult, queries.len);
 
         // Process queries in parallel using all CPU cores
@@ -5118,7 +5171,7 @@ pub const VectorDB = struct {
                 fn searchWorker(ctx: @This()) void {
                     for (ctx.start..ctx.end) |i| {
                         if (i >= ctx.queries.len) break;
-                        ctx.results[i] = ctx.db.search(ctx.queries[i], ctx.k) catch |err| {
+                        ctx.results[i] = ctx.db.searchLocked(ctx.queries[i], ctx.k) catch |err| {
                             @panic(@errorName(err));
                         };
                     }
@@ -5147,7 +5200,7 @@ pub const VectorDB = struct {
         } else {
             // Single-threaded fallback
             for (queries, 0..) |query, i| {
-                results[i] = try self.search(query, k);
+                results[i] = try self.searchLocked(query, k);
             }
         }
 
@@ -5156,6 +5209,9 @@ pub const VectorDB = struct {
 
     // Persistence — single-file 64-byte-aligned zero-copy mmap binary format (.zector)
     pub fn save(self: *VectorDB, path: []const u8) !void {
+        self.rwlock.lockShared();
+        defer self.rwlock.unlockShared();
+
         const count = self.storage.count;
         const dim = self.storage.dimension;
         if (count > std.math.maxInt(u32) or dim > std.math.maxInt(u32)) {
@@ -5734,6 +5790,7 @@ pub const VectorDB = struct {
             .read_only = true,
             .mmap_region = region,
             .mmap_internal_to_external = mmap_ext,
+            .rwlock = .{},
         };
     }
 
@@ -5752,7 +5809,16 @@ pub const VectorDB = struct {
 
     /// Update the search ef parameter (controls quality vs speed during queries).
     pub fn setSearchEf(self: *VectorDB, ef: usize) void {
+        self.rwlock.lock();
+        defer self.rwlock.unlock();
         self.search_ef = ef;
+    }
+
+    /// Enable or disable the turbo search path safely under exclusive lock.
+    pub fn setTurboEnabled(self: *VectorDB, enabled: bool) void {
+        self.rwlock.lock();
+        defer self.rwlock.unlock();
+        self.turbo_enabled = enabled;
     }
 };
 
@@ -6405,6 +6471,245 @@ test "mmap load rejects corrupt, truncated, wrong-magic, wrong-version, and scal
     }
 }
 
+test "concurrent search after buildIndex + addVector (lazy turbo rebuild race)" {
+    const allocator = std.testing.allocator;
+    const dim: usize = 64;
+    const n: usize = 2200;
+    const n_threads: usize = 8;
+    const queries_per_thread: usize = 30;
+
+    var db = try VectorDB.init(allocator, dim, .{
+        .initial_capacity = n + 8,
+        .index_m = 16,
+        .index_ef_construction = 80,
+        .enable_turbo = true,
+        .ivf_min_vectors = 2048,
+    });
+    defer db.deinit();
+
+    var prng = std.Random.DefaultPrng.init(0x2026_0002);
+    const rand = prng.random();
+
+    const flat = try allocator.alloc(f32, (n + 1) * dim);
+    defer allocator.free(flat);
+    const slices = try allocator.alloc([]const f32, n);
+    defer allocator.free(slices);
+
+    for (0..n + 1) |i| {
+        const v = flat[i * dim ..][0..dim];
+        for (v) |*x| x.* = rand.float(f32) * 2.0 - 1.0;
+        VectorOps.normalize(v);
+        if (i < n) slices[i] = v;
+    }
+
+    try db.addBatch(slices);
+    try db.rebuildTurboIndex();
+    db.setSearchEf(96);
+
+    // Inserting one more vector marks turbo_dirty = true and triggers concurrent lazy rebuild on search.
+    const extra_id = try db.addVector(flat[n * dim ..][0..dim], null);
+    try std.testing.expectEqual(n, extra_id);
+    try std.testing.expect(db.turbo_dirty);
+
+    var ready = std.atomic.Value(usize).init(0);
+    var mismatches = std.atomic.Value(usize).init(0);
+    var errors_seen = std.atomic.Value(usize).init(0);
+
+    const WorkerCtx = struct {
+        db: *VectorDB,
+        flat: []const f32,
+        tid: usize,
+        ready: *std.atomic.Value(usize),
+        mismatches: *std.atomic.Value(usize),
+        errors_seen: *std.atomic.Value(usize),
+
+        fn run(ctx: @This()) void {
+            _ = ctx.ready.fetchAdd(1, .acq_rel);
+            while (ctx.ready.load(.acquire) < n_threads) {
+                std.atomic.spinLoopHint();
+            }
+
+            var w_prng = std.Random.DefaultPrng.init(0x9E37_79B9 ^ @as(u64, ctx.tid));
+            const w_rand = w_prng.random();
+            for (0..queries_per_thread) |_| {
+                const target_id = w_rand.uintLessThan(usize, n + 1);
+                const q = ctx.flat[target_id * dim ..][0..dim];
+                const res = ctx.db.search(q, 5) catch {
+                    _ = ctx.errors_seen.fetchAdd(1, .monotonic);
+                    continue;
+                };
+                defer ctx.db.allocator.free(res);
+                if (res.len == 0 or res[0].idx != target_id) {
+                    _ = ctx.mismatches.fetchAdd(1, .monotonic);
+                }
+            }
+        }
+    };
+
+    var threads: [n_threads]std.Thread = undefined;
+    for (0..n_threads) |t| {
+        threads[t] = try std.Thread.spawn(.{}, WorkerCtx.run, .{WorkerCtx{
+            .db = &db,
+            .flat = flat,
+            .tid = t,
+            .ready = &ready,
+            .mismatches = &mismatches,
+            .errors_seen = &errors_seen,
+        }});
+    }
+    for (threads) |t| t.join();
+
+    try std.testing.expectEqual(@as(usize, 0), errors_seen.load(.acquire));
+    try std.testing.expectEqual(@as(usize, 0), mismatches.load(.acquire));
+    try std.testing.expect(!db.turbo_dirty);
+}
+
+test "concurrent readers and writers (addVector + search + searchBatch in parallel)" {
+    const allocator = std.testing.allocator;
+    const dim: usize = 64;
+    const n_init: usize = 2100;
+    const n_writes: usize = 16;
+    const n_readers: usize = 4;
+
+    var db = try VectorDB.init(allocator, dim, .{
+        .initial_capacity = n_init + n_writes + 4,
+        .index_m = 16,
+        .index_ef_construction = 64,
+        .enable_turbo = true,
+        .ivf_min_vectors = 2048,
+    });
+    defer db.deinit();
+
+    var prng = std.Random.DefaultPrng.init(0x2026_0003);
+    const rand = prng.random();
+
+    const flat = try allocator.alloc(f32, (n_init + n_writes) * dim);
+    defer allocator.free(flat);
+    const init_slices = try allocator.alloc([]const f32, n_init);
+    defer allocator.free(init_slices);
+
+    for (0..n_init + n_writes) |i| {
+        const v = flat[i * dim ..][0..dim];
+        for (v) |*x| x.* = rand.float(f32) * 2.0 - 1.0;
+        VectorOps.normalize(v);
+        if (i < n_init) init_slices[i] = v;
+    }
+
+    try db.addBatch(init_slices);
+    db.setSearchEf(64);
+
+    var start_gate = std.atomic.Value(usize).init(0);
+    var writer_done = std.atomic.Value(bool).init(false);
+    var failures = std.atomic.Value(usize).init(0);
+
+    const ReaderCtx = struct {
+        db: *VectorDB,
+        flat: []const f32,
+        tid: usize,
+        start_gate: *std.atomic.Value(usize),
+        writer_done: *std.atomic.Value(bool),
+        failures: *std.atomic.Value(usize),
+
+        fn run(ctx: @This()) void {
+            _ = ctx.start_gate.fetchAdd(1, .acq_rel);
+            while (ctx.start_gate.load(.acquire) < n_readers + 1) {
+                std.atomic.spinLoopHint();
+            }
+
+            var r_prng = std.Random.DefaultPrng.init(0xABCD_1234 ^ @as(u64, ctx.tid));
+            const r_rand = r_prng.random();
+            var iter: usize = 0;
+            while (!ctx.writer_done.load(.acquire) or iter < 15) : (iter += 1) {
+                const target = r_rand.uintLessThan(usize, n_init);
+                const q = ctx.flat[target * dim ..][0..dim];
+                if (iter % 5 == 0) {
+                    const qs = [_][]const f32{ q, ctx.flat[((target + 1) % n_init) * dim ..][0..dim] };
+                    const batch = ctx.db.searchBatch(&qs, 4) catch {
+                        _ = ctx.failures.fetchAdd(1, .monotonic);
+                        continue;
+                    };
+                    defer {
+                        for (batch) |row| ctx.db.allocator.free(row);
+                        ctx.db.allocator.free(batch);
+                    }
+                    for (batch) |row| {
+                        if (row.len == 0 or row[0].idx >= n_init + n_writes) {
+                            _ = ctx.failures.fetchAdd(1, .monotonic);
+                        }
+                    }
+                } else {
+                    const res = ctx.db.search(q, 4) catch {
+                        _ = ctx.failures.fetchAdd(1, .monotonic);
+                        continue;
+                    };
+                    defer ctx.db.allocator.free(res);
+                    if (res.len == 0 or res[0].idx >= n_init + n_writes) {
+                        _ = ctx.failures.fetchAdd(1, .monotonic);
+                    }
+                }
+            }
+        }
+    };
+
+    const WriterCtx = struct {
+        db: *VectorDB,
+        flat: []const f32,
+        start_gate: *std.atomic.Value(usize),
+        writer_done: *std.atomic.Value(bool),
+        failures: *std.atomic.Value(usize),
+
+        fn run(ctx: @This()) void {
+            defer ctx.writer_done.store(true, .release);
+            _ = ctx.start_gate.fetchAdd(1, .acq_rel);
+            while (ctx.start_gate.load(.acquire) < n_readers + 1) {
+                std.atomic.spinLoopHint();
+            }
+
+            for (0..n_writes) |w| {
+                const vec = ctx.flat[(n_init + w) * dim ..][0..dim];
+                const id = ctx.db.addVector(vec, null) catch {
+                    _ = ctx.failures.fetchAdd(1, .monotonic);
+                    return;
+                };
+                if (id != n_init + w) {
+                    _ = ctx.failures.fetchAdd(1, .monotonic);
+                }
+                if (w % 4 == 3) {
+                    ctx.db.setSearchEf(if (w % 8 == 3) 80 else 64);
+                }
+            }
+            ctx.db.rebuildTurboIndex() catch {
+                _ = ctx.failures.fetchAdd(1, .monotonic);
+            };
+        }
+    };
+
+    var reader_threads: [n_readers]std.Thread = undefined;
+    for (0..n_readers) |t| {
+        reader_threads[t] = try std.Thread.spawn(.{}, ReaderCtx.run, .{ReaderCtx{
+            .db = &db,
+            .flat = flat,
+            .tid = t,
+            .start_gate = &start_gate,
+            .writer_done = &writer_done,
+            .failures = &failures,
+        }});
+    }
+    const writer_thread = try std.Thread.spawn(.{}, WriterCtx.run, .{WriterCtx{
+        .db = &db,
+        .flat = flat,
+        .start_gate = &start_gate,
+        .writer_done = &writer_done,
+        .failures = &failures,
+    }});
+
+    writer_thread.join();
+    for (reader_threads) |t| t.join();
+
+    try std.testing.expectEqual(@as(usize, 0), failures.load(.acquire));
+    try std.testing.expectEqual(n_init + n_writes, db.storage.count);
+}
+
 test {
     _ = fastscan;
     _ = persistence;
@@ -6466,7 +6771,7 @@ export fn zector_set_search_ef(db: *VectorDB, ef: u32) void {
 }
 
 export fn zector_set_turbo_enabled(db: *VectorDB, enabled: bool) void {
-    db.turbo_enabled = enabled;
+    db.setTurboEnabled(enabled);
 }
 
 export fn zector_search(
@@ -6525,6 +6830,8 @@ export fn zector_search_batch(
 }
 
 export fn zector_count(db: *VectorDB) u64 {
+    db.rwlock.lockShared();
+    defer db.rwlock.unlockShared();
     return @intCast(db.storage.count);
 }
 

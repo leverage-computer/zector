@@ -7,6 +7,7 @@ import ctypes
 import numpy as np
 import os
 import sys
+import threading
 
 # Load shared library
 _lib_ext = ".dylib" if sys.platform == "darwin" else ".so"
@@ -98,16 +99,11 @@ class ZectorDB:
     def _init_from_ptr(self, ptr, dim):
         self.dim = int(dim)
         self._ptr = ptr
-        # Reusable per-instance buffers: searching is the hot path, so avoid
-        # allocating numpy arrays and re-deriving ctypes pointers per query.
+        # Per-thread reusable scratch buffers: searching is the hot path, so avoid
+        # allocating numpy arrays and re-deriving ctypes pointers per query while
+        # remaining thread-safe across concurrent Python threads.
         self._search = _lib.zector_search
-        self._query_buf = np.empty(self.dim, dtype=np.float32)
-        self._query_addr = self._query_buf.ctypes.data
-        self._out_k = 0
-        self._out_ids = None
-        self._out_dists = None
-        self._out_ids_addr = 0
-        self._out_dists_addr = 0
+        self._tls = threading.local()
 
     def _check_open(self):
         if not getattr(self, "_ptr", None):
@@ -139,13 +135,17 @@ class ZectorDB:
         obj._init_from_ptr(ptr, dim)
         return obj
 
-    def _ensure_out(self, k):
-        if k != self._out_k:
-            self._out_ids = np.empty(k, dtype=np.uint64)
-            self._out_dists = np.empty(k, dtype=np.float32)
-            self._out_ids_addr = self._out_ids.ctypes.data
-            self._out_dists_addr = self._out_dists.ctypes.data
-            self._out_k = k
+    def _get_thread_buffers(self, k):
+        tls = self._tls
+        if getattr(tls, "out_k", 0) != k:
+            out_ids = np.empty(k, dtype=np.uint64)
+            out_dists = np.empty(k, dtype=np.float32)
+            tls.out_ids = out_ids
+            tls.out_dists = out_dists
+            tls.out_ids_addr = out_ids.ctypes.data
+            tls.out_dists_addr = out_dists.ctypes.data
+            tls.out_k = k
+        return tls
 
     def add(self, vector):
         """Add a single vector. Returns its index."""
@@ -198,6 +198,7 @@ class ZectorDB:
             (ids, distances) - numpy arrays of shape (found,)
         """
         self._check_open()
+        tls = self._get_thread_buffers(k)
         if isinstance(query, np.ndarray) and query.dtype == np.float32 and query.ndim == 1 and query.flags.c_contiguous:
             if query.shape[0] != self.dim:
                 raise ValueError(f"Expected dimension {self.dim}, got {query.shape[0]}")
@@ -206,13 +207,17 @@ class ZectorDB:
             q = np.ascontiguousarray(query, dtype=np.float32).ravel()
             if q.shape[0] != self.dim:
                 raise ValueError(f"Expected dimension {self.dim}, got {q.shape[0]}")
-            self._query_buf[:] = q
-            q_addr = self._query_addr
-        self._ensure_out(k)
-        found = self._search(self._ptr, q_addr, k, self._out_ids_addr, self._out_dists_addr)
+            query_buf = getattr(tls, "query_buf", None)
+            if query_buf is None:
+                query_buf = np.empty(self.dim, dtype=np.float32)
+                tls.query_buf = query_buf
+                tls.query_addr = query_buf.ctypes.data
+            query_buf[:] = q
+            q_addr = tls.query_addr
+        found = self._search(self._ptr, q_addr, k, tls.out_ids_addr, tls.out_dists_addr)
         if found < 0:
             raise RuntimeError("Search failed")
-        return self._out_ids[:found].copy(), self._out_dists[:found].copy()
+        return tls.out_ids[:found].copy(), tls.out_dists[:found].copy()
 
     def batch_search(self, queries, k=10):
         """Search multiple queries in parallel across all cores.
