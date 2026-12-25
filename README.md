@@ -49,6 +49,8 @@ The tables show queries per second (QPS) interpolated along each engine’s Pare
 | faiss-hnsw-sq8 + refine | 432.8 | 482 | — |
 | usearch (i8) | 183.4 | — | — |
 
+![Single-thread QPS at 90% and 95% recall@10 on SIFT-128-Euclidean and DBpedia OpenAI 1536d. Zector led on both datasets across 90%, 95%, and 99% recall@10. Higher is better.](docs/assets/benchmarks-sift-openai1536.png)
+
 ### sift-128-euclidean — 1,000,000 vectors (native L2, 4-core Xeon)
 
 | engine | build (s) | QPS @ 90% recall | QPS @ 95% recall | QPS @ 99% recall |
